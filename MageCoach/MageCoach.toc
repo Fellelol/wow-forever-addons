@@ -1,8 +1,8 @@
 ## Interface: 16001
 ## Title: MageCoach
-## Notes: Mage helper for WoW Forever: distance meter with spell ranges, Cone of Cold width overlay, trainer list, level tips, map pins, gear score and DPS.
+## Notes: Mage helper for WoW Forever: curved distance arc with spell ranges, curved Cone of Cold band, trainer list, level tips, map pins, gear score and DPS.
 ## Author: Felix
-## Version: 0.3.0
+## Version: 0.4.0
 ## SavedVariables: MageCoachDB
 ## SavedVariablesPerCharacter: MageCoachCharDB
 
