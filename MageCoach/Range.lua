@@ -193,6 +193,22 @@ local function ItemInRange(id, unit)
     if v == 1 or v == true then return true elseif v == 0 or v == false then return false end
 end
 
+-- The range the game gives the item's use spell (more reliable than the table), else the table value.
+local function ItemYards(it)
+    if it.game == nil then
+        local getSpell = (C_Item and C_Item.GetItemSpell) or GetItemSpell
+        if type(getSpell) == "function" then
+            local ok, _, spellID = pcall(getSpell, it[1])
+            if ok and spellID and not IsSecret(spellID) then
+                local info = SpellInfo(spellID)
+                local r = info and info.maxRange
+                it.game = (type(r) == "number" and not IsSecret(r) and r > 0) and r or false
+            end
+        end
+    end
+    return it.game or it[2]
+end
+
 local function RequestItems()
     if not (C_Item and C_Item.RequestLoadItemDataByID) then return end
     for _, it in ipairs(PROBE_ITEMS) do pcall(C_Item.RequestLoadItemDataByID, it[1]) end
@@ -228,7 +244,10 @@ function MC:TargetDistance(unit)
         end
     end
     if not InCombat() then
-        for _, it in ipairs(PROBE_ITEMS) do result(it[2], ItemInRange(it[1], unit)) end
+        for _, it in ipairs(PROBE_ITEMS) do
+            local r = ItemInRange(it[1], unit)
+            if r ~= nil then result(ItemYards(it), r) end
+        end
     end
     if not any then return nil end
     if hi and hi < lo then hi = lo end -- checks measure slightly differently; trust the larger
@@ -716,7 +735,7 @@ local function WatchChecks(unit)
     if not InCombat() then
         for _, it in ipairs(PROBE_ITEMS) do
             local r = ItemInRange(it[1], unit)
-            if r ~= nil then out["item " .. it[2]] = r end
+            if r ~= nil then out["item " .. floor(ItemYards(it) + 0.5)] = r end
         end
     end
     return out
@@ -854,9 +873,10 @@ function MC:RangeDebug()
         local parts = {}
         for _, it in ipairs(PROBE_ITEMS) do
             local r = ItemInRange(it[1], "target")
-            tinsert(parts, it[2] .. (r == true and "|cff40ff40+|r" or r == false and "|cffff6060-|r" or "|cff808080?|r"))
+            local y = it.game and floor(it.game + 0.5) or it[2]
+            tinsert(parts, y .. (it.game and "" or "*") .. (r == true and "|cff40ff40+|r" or r == false and "|cffff6060-|r" or "|cff808080?|r"))
         end
-        P("  item checks (+ in, - out, ? no answer): " .. table.concat(parts, " "))
+        P("  item checks (+ in, - out, ? no answer, * range not confirmed by the game): " .. table.concat(parts, " "))
     else
         P("  item checks: target an enemy to test them")
     end
