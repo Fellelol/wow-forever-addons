@@ -65,8 +65,8 @@ local PROBE_ITEMS = {
 }
 
 local ZONE_COLORS = {
-    { 0.62, 0.60, 0.58 }, -- too close (under 7 yd): the mob is on you
-    { 1.00, 0.45, 0.26 }, -- the close spot (7-10 yd): Nova / Cone / Explosion range
+    { 0.62, 0.60, 0.58 }, -- too close (under 5 yd): the mob is on you
+    { 1.00, 0.45, 0.26 }, -- the close spot (5-10 yd): Nova / Cone / Explosion range
     { 0.36, 0.86, 0.70 }, -- in range of your spells
     { 0.42, 0.48, 0.60 }, -- out of range
 }
@@ -264,7 +264,7 @@ end
 ------------------------------------------------------------------------
 local hud
 local icons = {}
-local layout = { maxY = 40, near = 7, close = 10, far = 30, radius = 150 }
+local layout = { maxY = 40, near = 5, close = 10, far = 30, radius = 150 }
 local dotYards, dotColor = nil, { 1, 1, 1 }
 local estYards -- best guess inside the current bracket (see Estimate)
 
@@ -378,7 +378,7 @@ function MC:LayoutHUD()
     hud:SetSize(max(30, cfg.width * 3), cfg.height) -- the drag handle; the arc itself spills over
     hud:EnableMouse(MageCoachDB.hudUnlocked and true or false)
 
-    layout.near = cfg.near or 7
+    layout.near = cfg.near or 5
     layout.close = cfg.close or 10
     if layout.near >= layout.close then layout.near = max(0, layout.close - 3) end
     -- which spells, and how far they reach
@@ -480,6 +480,11 @@ end
 -- That makes the dot follow a mob walking in quite closely even when the brackets are wide.
 local function Estimate(lo, hi, dt)
     local top = hi or (lo + 3)
+    -- a bracket inside the close spot (e.g. 5-8 yd): park the dot in the middle of the spot
+    if hi and lo >= layout.near - 0.01 and hi <= layout.close + 0.01 then
+        estYards = (layout.near + layout.close) / 2
+        return estYards
+    end
     local mid = (lo + top) / 2
     local inset = min(0.5, (top - lo) / 4)
     if not estYards then
@@ -489,7 +494,7 @@ local function Estimate(lo, hi, dt)
     elseif estYards > top - inset then
         estYards = top - inset
     else
-        estYards = estYards + (mid - estYards) * min(1, (dt or 0.03) * 0.5)
+        estYards = estYards + (mid - estYards) * min(1, (dt or 0.03) * 1.2)
     end
     return min(estYards, layout.maxY)
 end
@@ -520,7 +525,7 @@ local function UpdateHUD(dt)
     end
 
     if want then
-        dotYards = dotYards and Lerp(dotYards, want, min(1, (dt or 0.03) * 12)) or want
+        dotYards = dotYards and Lerp(dotYards, want, min(1, (dt or 0.03) * 25)) or want
         local c = ZONE_COLORS[ZoneOf(dotYards)]
         for i = 1, 3 do dotColor[i] = Lerp(dotColor[i], c[i], 0.25) end
         local angle = AngleOf(dotYards)
@@ -545,7 +550,7 @@ local function UpdateHUD(dt)
         local p = hud.pips[i]
         local c = ZONE_COLORS[p.zone]
         local a = 0.22
-        if p.zone == 2 then a = 0.4 end -- the 7-10 yd spot always shows a little
+        if p.zone == 2 then a = 0.4 end -- the 5-10 yd spot always shows a little
         if dotYards and p.yards <= dotYards then a = 0.95 end
         if p.zone == 1 and a < 0.9 then a = a * 0.6 end
         p.tex:SetVertexColor(c[1], c[2], c[3], a)
@@ -812,7 +817,7 @@ function MC:RangeCommand(cmd, rest)
         if tonumber(a) then cfg.near = tonumber(a) end
         if tonumber(b) then cfg.close = tonumber(b) end
         if c3 and c3:lower() == "auto" then cfg.far = nil elseif tonumber(c3) then cfg.far = tonumber(c3) end
-        P(format("Zones: close spot %d-%d yd, in range up to %s", cfg.near or 7, cfg.close or 10,
+        P(format("Zones: close spot %d-%d yd, in range up to %s", cfg.near or 5, cfg.close or 10,
             cfg.far and (cfg.far .. " yd") or "your longest spell"))
     elseif sub == "icons" then
         local v = args:lower()
