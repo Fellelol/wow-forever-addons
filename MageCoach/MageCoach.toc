@@ -1,15 +1,15 @@
 ## Interface: 16001
 ## Title: MageCoach
-## Notes: Mage leveling helper for WoW Forever: Frost AoE build guide, talent coach, trainer list, AoE/mana tips, map pins and zone suggestions.
+## Notes: Mage helper for WoW Forever: distance meter with spell ranges, Cone of Cold width overlay, trainer list, level tips, map pins, gear score and DPS.
 ## Author: Felix
-## Version: 0.2.0
+## Version: 0.3.0
 ## SavedVariables: MageCoachDB
 ## SavedVariablesPerCharacter: MageCoachCharDB
 
 Data.lua
 Core.lua
+Range.lua
 Map.lua
-Rotation.lua
 Power.lua
 Dps.lua
 Meter.lua

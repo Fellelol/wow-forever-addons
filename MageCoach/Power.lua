@@ -1,4 +1,4 @@
--- "Mage power": one number for how good your gear is for leveling on your chosen path,
+-- "Mage power": one number for how good your gear is for leveling for your main school,
 -- plus a tooltip line on any item showing what equipping it would do to that number.
 -- Stats are read from the item's tooltip text (English client), so it also covers
 -- "Equip:" lines such as spell damage, spell crit and mana per 5.
@@ -22,12 +22,11 @@ local BASE = {
     -- rating-style stats, in case this client uses them
     critrating = 0.5, hasterating = 0.5, masteryrating = 0.3, versrating = 0.4, sprating = 1.0,
 }
--- Path tweaks: school damage counts fully for your main school, a bit for the rest.
+-- School tweaks: damage counts fully for your main school, a bit for the rest.
 local PATH = {
     arcane   = { school = { Arcane = 1.0, Fire = 0.4, Frost = 0.3 } },
     frost    = { school = { Frost = 1.0, Fire = 0.3, Arcane = 0.3 } },
     fire     = { school = { Fire = 1.0, Arcane = 0.3, Frost = 0.3 } },
-    frostaoe = { school = { Frost = 1.0, Arcane = 0.4, Fire = 0.2 }, sta = 0.5, int = 0.5 },
 }
 MC.PowerWeights = { base = BASE, path = PATH }
 
@@ -136,7 +135,7 @@ local cache = {}
 -- Score one item for the given path. Returns score, stats table.
 function MC:ItemPower(link, pathKey)
     if not link then return 0, {} end
-    pathKey = pathKey or self:PathKey()
+    pathKey = pathKey or self:School()
     local key = pathKey .. link
     if cache[key] then return cache[key].score, cache[key].stats end
     local info = ItemInfo(link)
@@ -200,7 +199,7 @@ function MC:PowerChange(link)
     if not info then return end
     local slots = LOC_SLOTS[info.equipLoc]
     if not slots then return end
-    local pathKey = self:PathKey()
+    local pathKey = self:School()
     local new = self:ItemPower(link, pathKey)
     local total = self:GearPower(pathKey)
 
@@ -293,7 +292,7 @@ function MC:UpdatePowerLabel()
     local total = on and Num(self:GearPower()) or ""
     if self.powerLabel then
         if on then
-            local path = self:Path()
+            local path = self:SchoolInfo()
             local dps = self.EstimateDps and self:EstimateDps()
             self.powerLabel:SetText("Mage power: |cffffffff" .. total .. "|r" ..
                 (dps and dps.dps > 0 and ("  ~|cffffffff" .. format("%.1f", dps.dps) .. "|r DPS (" .. dps.spell .. ")") or "") ..
@@ -333,8 +332,8 @@ local function CreatePowerLabel()
 end
 
 function MC:PowerReport()
-    local pathKey = self:PathKey()
-    self.Print("Mage power " .. Num(self:GearPower(pathKey)) .. " for " .. self:Path().name .. ":")
+    local pathKey = self:School()
+    self.Print("Mage power " .. Num(self:GearPower(pathKey)) .. " for " .. self:SchoolInfo().name .. ":")
     for _, slot in ipairs(SLOTS) do
         local p, link = SlotPower(slot, pathKey)
         if link then self.Print(format("  %s: %s  %s", SLOT_NAMES[slot], Num(p), link)) end
@@ -396,7 +395,7 @@ function MC:UpdateTargetPower()
         return
     end
     local guid = UnitGUID("target")
-    local key = guid and (guid .. self:PathKey())
+    local key = guid and (guid .. self:School())
     if key and targetCache[key] then
         fs:SetText("|cff69ccf0Power|r " .. Num(targetCache[key]))
     elseif SafeCall(CanInspect, "target") and SafeCall(CheckInteractDistance, "target", 1)
@@ -413,7 +412,7 @@ end
 
 local function OnInspectReady(guid)
     if not guid or guid ~= UnitGUID("target") then return end
-    local pathKey = MC:PathKey()
+    local pathKey = MC:School()
     local total = ReadTargetGear(pathKey)
     if not total then
         tries = tries + 1

@@ -1,4 +1,4 @@
--- Rough sustained DPS estimate: your path's main filler spell (Frostbolt / Fireball / Arcane Missiles)
+-- Rough sustained DPS estimate: your main school's filler spell (Frostbolt / Fireball / Arcane Missiles)
 -- cast back to back, using your spell damage, crit, hit, talents and active buffs.
 -- It ignores mana, movement and procs, so it's for comparing gear and buffs, not a combat log.
 local _, MC = ...
@@ -21,7 +21,7 @@ local SPELLS = {
         { 24, 24, 3, 8, 0, 3 }, { 36, 36, 4, 16, 0, 4 }, { 56, 56, 5, 24, 0, 5 }, { 83, 83, 5, 32, 0, 5 },
         { 115, 115, 5, 40, 0, 5 }, { 151, 151, 5, 48, 0, 5 }, { 192, 192, 5, 56, 0, 5 }, { 230, 230, 5, 60, 0, 5 } } },
 }
-local FILLER = { frost = { "Frostbolt" }, frostaoe = { "Frostbolt" }, fire = { "Fireball" },
+local FILLER = { frost = { "Frostbolt" }, fire = { "Fireball" },
     arcane = { "Arcane Missiles", "Fireball" } }
 
 -- Known % damage buffs (flat spell damage / crit buffs are already in the game's own numbers).
@@ -86,7 +86,7 @@ end
 -- The estimate
 ------------------------------------------------------------------------
 local function PickSpell()
-    for _, name in ipairs(FILLER[MC:PathKey()] or FILLER.arcane) do
+    for _, name in ipairs(FILLER[MC:School()] or FILLER.arcane) do
         if MC:Known(name) then return name end
     end
 end

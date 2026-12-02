@@ -6,7 +6,7 @@ local floor, max, min = math.floor, math.max, math.min
 local format, tinsert, concat = string.format, table.insert, table.concat
 
 local MAX_LEVEL = 60
-local TABS = { "Talents", "Trainer", "Tips", "Zones" }
+local TABS = { "Range", "Trainer", "Tips", "Zones" }
 
 ------------------------------------------------------------------------
 -- Helpers
@@ -34,27 +34,44 @@ function MC:Level()
     return self.levelOverride or UnitLevel("player") or 1
 end
 
-function MC:PathKey()
-    local key = MageCoachCharDB and MageCoachCharDB.path
-    if not key or not D.Paths[key] then key = D.DefaultPath or "arcane" end
-    return key
+-- Main school: only used to weight gear (Mage power) and pick the filler spell for the DPS estimate.
+local SCHOOLS = {
+    frost = { name = "Frost", color = "ff3fc7eb" },
+    fire = { name = "Fire", color = "ffff7c0a" },
+    arcane = { name = "Arcane", color = "ffb48cff" },
+}
+MC.Schools = SCHOOLS
+
+function MC:School()
+    local key = MageCoachCharDB and MageCoachCharDB.school
+    if SCHOOLS[key] then return key end
+    local old = MageCoachCharDB and MageCoachCharDB.path -- from the old talent-path setting
+    if old == "fire" or old == "arcane" then return old end
+    return "frost"
 end
 
-function MC:Path()
-    return D.Paths[self:PathKey()]
+function MC:SchoolInfo()
+    return SCHOOLS[self:School()]
 end
 
-------------------------------------------------------------------------
--- Talent API (defensive: WoW Forever may or may not expose the classic talent calls)
-------------------------------------------------------------------------
--- Returns { [talentName] = currentRank } or nil when the classic API is unavailable.
+function MC:SetSchool(key)
+    if not SCHOOLS[key] then
+        Print("Use: /mc school frost|fire|arcane")
+        return
+    end
+    MageCoachCharDB.school = key
+    Print("Main school: " .. C(SCHOOLS[key].color, SCHOOLS[key].name) .. " (used for Mage power and the DPS estimate)")
+    if self.UpdatePowerLabel then self:UpdatePowerLabel() end
+end
+
+-- Returns { [talentName] = currentRank } or nil when the classic talent API is unavailable.
+-- Used by the DPS estimate for damage talents.
 function MC:ReadTalentRanks()
     if type(GetNumTalentTabs) ~= "function" or type(GetNumTalents) ~= "function" or type(GetTalentInfo) ~= "function" then
         return nil
     end
     local ok, numTabs = pcall(GetNumTalentTabs)
     if not ok or type(numTabs) ~= "number" or numTabs == 0 then return nil end
-
     local ranks, found = {}, false
     for tab = 1, numTabs do
         local okN, n = pcall(GetNumTalents, tab)
@@ -71,117 +88,18 @@ function MC:ReadTalentRanks()
     return found and ranks or nil
 end
 
--- Works out where the player is on the chosen path.
--- Returns a table: { missing = {...}, nextPick = {lvl, name}, apiOk = bool, unknown = {name=true} }
-function MC:TalentStatus()
-    local path = self:Path()
-    local level = self:Level()
-    local owed = max(0, min(#path.talents, level - 9))
-    local ranks = self:ReadTalentRanks()
-    local status = { apiOk = ranks ~= nil, missing = {}, unknown = {}, owed = owed }
-
-    if ranks then
-        local running = {}
-        for i = 1, #path.talents do
-            local name = path.talents[i]
-            running[name] = (running[name] or 0) + 1
-            if ranks[name] == nil then status.unknown[name] = true end
-            local have = ranks[name] or 0
-            if have < running[name] then
-                if i <= owed then
-                    tinsert(status.missing, { lvl = i + 9, name = name })
-                elseif not status.upcoming then
-                    status.upcoming = { lvl = i + 9, name = name }
-                end
-            end
-        end
-        status.nextPick = status.missing[1] or status.upcoming
-    else
-        if owed >= 1 then
-            status.nextPick = { lvl = level, name = path.talents[owed] }
-        elseif level < 10 then
-            status.nextPick = { lvl = 10, name = path.talents[1] }
-        end
-        if owed < #path.talents then
-            status.upcoming = { lvl = owed + 10, name = path.talents[owed + 1] }
-        end
+-- True if the spell is in your spellbook.
+function MC:Known(name)
+    if not name then return false end
+    if C_Spell and C_Spell.GetSpellInfo then
+        local ok, info = pcall(C_Spell.GetSpellInfo, name)
+        if ok and info then return true end
     end
-    return status
-end
-
-------------------------------------------------------------------------
--- Page builders (return a single rich-text string)
-------------------------------------------------------------------------
-local function NoteFor(path, lvl)
-    for _, n in ipairs(path.notes) do
-        if n[1] == lvl then return n[2] end
+    if type(GetSpellInfo) == "function" then
+        local ok, n = pcall(GetSpellInfo, name)
+        if ok and n then return true end
     end
-end
-
-function MC:BuildTalents()
-    local path, level = self:Path(), self:Level()
-    local st = self:TalentStatus()
-    local out = {}
-
-    tinsert(out, C(path.color, path.name .. " leveling") .. "  " .. C(GREY, "(" .. path.split .. ")"))
-    tinsert(out, C(WHITE, path.blurb))
-    tinsert(out, " ")
-
-    if level < 10 then
-        tinsert(out, C(YELLOW, "Talents start at level 10.") .. " First pick: " .. C(GOLD, path.talents[1]))
-    elseif st.apiOk then
-        if #st.missing > 0 then
-            tinsert(out, C(YELLOW, format("Take next: %s", st.missing[1].name)))
-            if #st.missing > 1 then
-                tinsert(out, C(GREY, format("%d guide points not matched yet (unspent, or spent elsewhere).", #st.missing)))
-            end
-        elseif st.upcoming then
-            tinsert(out, C(GREEN, "You're on track!") .. "  Next at level " .. st.upcoming.lvl .. ": " .. C(GOLD, st.upcoming.name))
-        else
-            tinsert(out, C(GREEN, "Build complete."))
-        end
-        local unknownList = {}
-        for name in pairs(st.unknown) do tinsert(unknownList, name) end
-        if #unknownList > 0 then
-            table.sort(unknownList)
-            tinsert(out, C(RED, "Not found in your talent tree: ") .. C(GREY, concat(unknownList, ", ")))
-        end
-    else
-        if st.nextPick then
-            tinsert(out, C(YELLOW, format("Level %d point: %s", st.nextPick.lvl, st.nextPick.name)))
-        end
-        tinsert(out, C(GREY, "(Can't read your talent tree on this client, so this follows your level only.)"))
-    end
-    tinsert(out, " ")
-
-    -- Missing lookup for colouring.
-    local missingAt = {}
-    for _, m in ipairs(st.missing) do missingAt[m.lvl] = true end
-
-    local seen = {}
-    for i, name in ipairs(path.talents) do
-        local lvl = i + 9
-        local note = NoteFor(path, lvl)
-        if note then tinsert(out, C(GOLD, "  " .. note)) end
-        seen[name] = (seen[name] or 0) + 1
-        local info = D.TalentInfo and D.TalentInfo[name]
-        local line = format("%2d  %s", lvl, name)
-        if info then line = line .. format(" %d/%d", seen[name], info[3]) end
-        if info and seen[name] == 1 then line = line .. "  " .. C(GREY, "- " .. info[4]) end
-        if lvl > level then
-            line = C(GREY, line)
-        elseif missingAt[lvl] then
-            line = C(YELLOW, line .. "   <- take this")
-        elseif lvl == level then
-            line = C(GREEN, line .. "   (this level)")
-        else
-            line = C(GREEN, line)
-        end
-        tinsert(out, line)
-    end
-    tinsert(out, " ")
-    tinsert(out, C(GREY, "Built from the Mobalytics leveling guide, checked against the WoW Forever talent data (Nov 2026). Swap points freely."))
-    return concat(out, "\n")
+    return false
 end
 
 local function SpellLabel(s)
@@ -191,11 +109,10 @@ local function SpellLabel(s)
 end
 
 function MC:BuildTrainer()
-    local pathKey, path, level = self:PathKey(), self:Path(), self:Level()
+    local level = self:Level()
     local out = {}
-    tinsert(out, C(path.color, "Trainer list - " .. path.name))
-    tinsert(out, C(GREY, path.skipNote))
-    tinsert(out, C(GREEN, "buy") .. "   " .. C(GREY, "optional / skip") .. "   " .. C(RED, "other spec only"))
+    tinsert(out, C(GOLD, "Trainer list"))
+    tinsert(out, C(GREEN, "new / buy") .. "   " .. C(GREY, "coming up") .. "   " .. C(RED, "needs a talent"))
     tinsert(out, " ")
 
     local byLevel, levels = {}, {}
@@ -215,10 +132,9 @@ function MC:BuildTrainer()
         for _, s in ipairs(byLevel[lvl]) do
             local label = SpellLabel(s)
             local line
-            if s[4] and s[4] ~= pathKey and not (s[4] == "frost" and pathKey == "frostaoe") then
-                line = C(RED, "  " .. label .. "  - " .. D.Paths[s[4]].name .. " only")
-            elseif path.skip[s[2]] and s[4] == nil then
-                line = C(GREY, "  " .. label .. "  - skip for " .. path.name)
+            if s[4] then
+                local tree = SCHOOLS[s[4]] and SCHOOLS[s[4]].name or s[4]
+                line = C(RED, "  " .. label .. "  - " .. tree .. " talent")
             else
                 line = C(lvl > level and GREY or GREEN, "  " .. label)
             end
@@ -237,7 +153,7 @@ function MC:Bracket(level)
 end
 
 function MC:BuildTips()
-    local path, level = self:Path(), self:Level()
+    local level = self:Level()
     local b = self:Bracket(level)
     local out = {}
 
@@ -246,15 +162,6 @@ function MC:BuildTips()
     tinsert(out, "  Wand: " .. b.wand)
     tinsert(out, "  " .. b.extra)
     if b.aoe then tinsert(out, "  " .. C(YELLOW, "AoE / mana: ") .. b.aoe) end
-    tinsert(out, " ")
-
-    tinsert(out, C(GOLD, "One-button macro") .. C(GREY, "  (type /mc macro)"))
-    tinsert(out, "  Press = single target,  Shift = Arcane Explosion,  Ctrl = Blizzard/Flamestrike at cursor.")
-    tinsert(out, "  The next-spell icon counts enemies on you and says when to hold Shift. Procs are on the icon, not the macro.")
-    tinsert(out, " ")
-
-    tinsert(out, C(path.color, path.name .. " rotation"))
-    for i, r in ipairs(path.rotation) do tinsert(out, format("  %d. %s", i, r)) end
     tinsert(out, " ")
 
     tinsert(out, C(GOLD, "Professions"))
@@ -359,23 +266,12 @@ function MC:CreateUI()
     local close = CreateFrame("Button", nil, frame, "UIPanelCloseButton")
     close:SetPoint("TOPRIGHT", -2, -2)
 
-    -- Path buttons
-    frame.pathButtons = {}
-    local prev
-    for _, key in ipairs(D.PathOrder) do
-        local b = MakeButton(frame, D.Paths[key].name, 100)
-        if prev then b:SetPoint("LEFT", prev, "RIGHT", 4, 0) else b:SetPoint("TOPLEFT", 12, -38) end
-        b:SetScript("OnClick", function() MC:SetPath(key) end)
-        frame.pathButtons[key] = b
-        prev = b
-    end
-
     -- Tab buttons
     frame.tabButtons = {}
     prev = nil
     for i, name in ipairs(TABS) do
         local b = MakeButton(frame, name, 100)
-        if prev then b:SetPoint("LEFT", prev, "RIGHT", 4, 0) else b:SetPoint("TOPLEFT", 12, -64) end
+        if prev then b:SetPoint("LEFT", prev, "RIGHT", 4, 0) else b:SetPoint("TOPLEFT", 12, -38) end
         b:SetScript("OnClick", function() MC:ShowTab(i) end)
         frame.tabButtons[i] = b
         prev = b
@@ -383,7 +279,7 @@ function MC:CreateUI()
 
     -- Scrolling body
     local scroll = CreateFrame("ScrollFrame", nil, frame)
-    scroll:SetPoint("TOPLEFT", 14, -94)
+    scroll:SetPoint("TOPLEFT", 14, -68)
     scroll:SetPoint("BOTTOMRIGHT", -14, 12)
     scroll:EnableMouseWheel(true)
     scroll:SetScript("OnMouseWheel", function(s, delta)
@@ -412,18 +308,15 @@ function MC:RestorePosition()
     if p then frame:SetPoint(p[1], UIParent, p[2], p[3], p[4]) else frame:SetPoint("CENTER", UIParent, "CENTER", 250, 0) end
 end
 
-local builders = { "BuildTalents", "BuildTrainer", "BuildTips", "BuildZones" }
+local builders = { "BuildRange", "BuildTrainer", "BuildTips", "BuildZones" }
 
 function MC:Refresh()
     if not frame or not frame:IsShown() then return end
     local tab = self.tab or 1
-    for key, b in pairs(frame.pathButtons) do
-        if key == self:PathKey() then b:LockHighlight() else b:UnlockHighlight() end
-    end
     for i, b in ipairs(frame.tabButtons) do
         if i == tab then b:LockHighlight() else b:UnlockHighlight() end
     end
-    frame.sub:SetText(format("Level %d  -  %s", self:Level(), self:Path().name))
+    frame.sub:SetText(format("Level %d", self:Level()))
     local ok, text = pcall(self[builders[tab]], self)
     if not ok then text = "|cffff6060Error building page:|r " .. tostring(text) end
     frame.body:SetText(text)
@@ -461,18 +354,6 @@ function MC:HideIfBeside(other)
         self.anchoredTo = nil
         self:RestorePosition()
     end
-end
-
-function MC:SetPath(key)
-    if not D.Paths[key] then
-        Print("Unknown path. Use: arcane, frost, fire, frostaoe")
-        return
-    end
-    MageCoachCharDB.path = key
-    Print("Path set to " .. C(D.Paths[key].color, D.Paths[key].name))
-    self:Refresh()
-    if self.RefreshMap then self:RefreshMap() end
-    if self.UpdatePowerLabel then self:UpdatePowerLabel() end
 end
 
 ------------------------------------------------------------------------
@@ -539,16 +420,9 @@ end
 ------------------------------------------------------------------------
 function MC:AnnounceLevel(level)
     if not self:IsMage() then return end
-    local path = self:Path()
-    local idx = level - 9
-    if idx >= 1 and path.talents[idx] then
-        Print(format("Level %d! Talent point -> %s", level, C(GOLD, path.talents[idx])))
-        local note = NoteFor(path, level)
-        if note then Print(C(GREY, note)) end
-    end
     local new = {}
     for _, s in ipairs(D.Spells) do
-        if s[1] == level and (not s[4] or s[4] == self:PathKey() or (s[4] == "frost" and self:PathKey() == "frostaoe")) then
+        if s[1] == level and not s[4] then
             tinsert(new, SpellLabel(s))
         end
     end
@@ -561,41 +435,25 @@ function MC:AnnounceLevel(level)
 end
 
 ------------------------------------------------------------------------
--- Talent / trainer window hooks
-------------------------------------------------------------------------
-local hooked = {}
-local TALENT_FRAMES = { "PlayerTalentFrame", "TalentFrame", "ClassTalentFrame", "PlayerSpellsFrame" }
-
-function MC:TryHookTalentFrames()
-    for _, name in ipairs(TALENT_FRAMES) do
-        local f = _G[name]
-        if f and not hooked[name] and f.HookScript then
-            hooked[name] = true
-            f:HookScript("OnShow", function(s) MC:ShowBeside(s, 1) end)
-            f:HookScript("OnHide", function(s) MC:HideIfBeside(s) end)
-        end
-    end
-end
-
-------------------------------------------------------------------------
 -- Slash commands
 ------------------------------------------------------------------------
 local function Help()
     Print("commands:")
     Print("  /mc - open/close")
-    Print("  /mc path arcane|frost|fire|frostaoe")
-    Print("  /mc talents | trainer | tips | zones")
+    Print("  /mc range | trainer | tips | zones  - open a page")
+    Print("  /mc hud on|off  - distance meter beside the screen centre")
+    Print("  /mc unlock | lock  - move the distance meter and cone overlay (drag them)")
+    Print("  /mc range add <yards|auto> <spell>  - put a spell on the meter (e.g. /mc range add 30 Flamestrike)")
+    Print("  /mc range del <spell>  |  /mc range reset  - remove a spell / back to defaults")
+    Print("  /mc range zones <close> <far|auto>  - zone colour limits (default 10 / your longest spell)")
+    Print("  /mc range max <yards>  |  height <px>  |  icon <px>")
+    Print("  /mc cone on|off  |  width <px>  |  height <px>  |  taper <0-0.9>  |  alpha <0.02-0.5>")
+    Print("  /mc school frost|fire|arcane  - main school for Mage power / DPS estimate")
     Print("  /mc pins on|off  - trainer pins + zone hint on the world map")
-    Print("  /mc pin <note>  - pin your current spot (e.g. /mc pin Melon Juice vendor)")
-    Print("  /mc pins clear  - remove your own pins")
-    Print("  /mc macro  - create/update your one-button rotation macro")
-    Print("  /mc helper on|off  - next-spell icon (shows on hostile targets)")
-    Print("  /mc lock | unlock  - lock or move the next-spell icon")
-    Print("  /mc aoe <n>  - enemies on you before it says AoE (default 3)")
-    Print("  /mc power  - gear score for your path (also shown on item tooltips)")
+    Print("  /mc pin <note>  - pin your current spot   /mc pins clear  - remove your pins")
+    Print("  /mc power  - gear score breakdown   /mc power on|off  - show/hide it")
     Print("  /mc dps  - how the DPS estimate is worked out")
-    Print("  /mc power on|off  - show/hide the tooltip + character frame line")
-    Print("  /mc auto on|off  - open beside talent window / trainer")
+    Print("  /mc auto on|off  - open the trainer list beside the class trainer")
     Print("  /mc minimap  - show/hide minimap button")
     Print("  /mc debug  - check which game APIs this client has")
 end
@@ -603,16 +461,6 @@ end
 local function Debug()
     local _, _, _, iface = GetBuildInfo()
     Print("interface " .. tostring(iface) .. ", level " .. MC:Level() .. ", faction " .. MC:Faction())
-    local function has(n) return (type(_G[n]) == "function") and "|cff40ff40yes|r" or "|cffff6060no|r" end
-    Print("GetNumTalentTabs " .. has("GetNumTalentTabs") .. "  GetTalentInfo " .. has("GetTalentInfo") .. "  GetNumTalents " .. has("GetNumTalents"))
-    local ranks = MC:ReadTalentRanks()
-    if ranks then
-        local n, sample = 0, nil
-        for name in pairs(ranks) do n = n + 1; sample = sample or name end
-        Print("talent tree readable: " .. n .. " talents (e.g. " .. tostring(sample) .. ")")
-    else
-        Print("talent tree NOT readable - talent coach falls back to level-only mode")
-    end
     Print("WorldMapFrame canvas " .. ((WorldMapFrame and WorldMapFrame.ScrollContainer and WorldMapFrame.ScrollContainer.Child) and "|cff40ff40yes|r" or "|cffff6060no|r"))
     if C_Map and C_Map.GetBestMapForUnit then
         local id = C_Map.GetBestMapForUnit("player")
@@ -627,16 +475,19 @@ SlashCmdList.MAGECOACH = function(msg)
     msg = (msg or ""):gsub("^%s+", ""):gsub("%s+$", "")
     local cmd, rest = msg:match("^(%S*)%s*(.-)$")
     cmd = (cmd or ""):lower()
+    rest = rest or ""
     if cmd == "" then
         MC:Toggle()
-    elseif cmd == "path" then
-        MC:SetPath((rest or ""):lower():gsub("%s", ""))
-    elseif cmd == "talents" then MC:ShowTab(1)
+    elseif cmd == "range" and rest == "" then MC:ShowTab(1)
+    elseif cmd == "range" or cmd == "hud" or cmd == "cone" or cmd == "lock" or cmd == "unlock" then
+        if MC.RangeCommand then MC:RangeCommand(cmd, rest) end
     elseif cmd == "trainer" then MC:ShowTab(2)
     elseif cmd == "tips" then MC:ShowTab(3)
     elseif cmd == "zones" then MC:ShowTab(4)
+    elseif cmd == "school" then
+        MC:SetSchool(rest:lower():gsub("%s", ""))
     elseif cmd == "pins" then
-        rest = (rest or ""):lower()
+        rest = rest:lower()
         if rest == "clear" then
             MageCoachDB.customPins = {}
             Print("Your pins were cleared.")
@@ -661,25 +512,8 @@ SlashCmdList.MAGECOACH = function(msg)
         Print("Previewing level " .. MC:Level())
         MC:Refresh()
         if MC.RefreshMap then MC:RefreshMap() end
-    elseif cmd == "macro" then
-        MC:MacroCommand()
-    elseif cmd == "helper" then
-        rest = (rest or ""):lower()
-        if rest == "on" or rest == "off" then MageCoachDB.helper = (rest == "on") else MageCoachDB.helper = not MageCoachDB.helper end
-        Print("Next-spell helper " .. (MageCoachDB.helper and "on" or "off"))
-    elseif cmd == "lock" or cmd == "unlock" then
-        MageCoachDB.helperLocked = (cmd == "lock")
-        Print("Helper " .. (MageCoachDB.helperLocked and "locked - it shows when you target an enemy" or "unlocked - it's on screen now, drag it where you want, then /mc lock"))
-    elseif cmd == "aoe" then
-        local n = tonumber(rest)
-        if n and n >= 2 then
-            MageCoachDB.aoeThreshold = math.floor(n)
-            Print("AoE suggested at " .. MageCoachDB.aoeThreshold .. "+ enemies on you")
-        else
-            Print("Usage: /mc aoe 3")
-        end
     elseif cmd == "power" then
-        rest = (rest or ""):lower()
+        rest = rest:lower()
         if rest == "on" or rest == "off" then
             MageCoachDB.power = (rest == "on")
             Print("Mage power " .. rest)
@@ -691,11 +525,26 @@ SlashCmdList.MAGECOACH = function(msg)
         if MC.DpsReport then MC:DpsReport() end
     elseif cmd == "debug" then
         Debug()
-        if MC.HelperDebug then MC:HelperDebug() end
+        if MC.RangeDebug then MC:RangeDebug() end
         if MC.MeterDebug then MC:MeterDebug() end
     else
         Help()
     end
+end
+
+------------------------------------------------------------------------
+-- Clean up what older versions left behind
+------------------------------------------------------------------------
+local function Cleanup()
+    -- the old next-spell helper made a "MageCoach" macro; it is gone now
+    if MageCoachDB.macroCreated and not InCombatLockdown() and type(GetMacroIndexByName) == "function" then
+        local idx = GetMacroIndexByName("MageCoach")
+        if idx and idx > 0 and type(DeleteMacro) == "function" then
+            if pcall(DeleteMacro, idx) then Print("Removed the old \"MageCoach\" rotation macro.") end
+        end
+    end
+    for _, k in ipairs({ "macroCreated", "helper", "helperLocked", "helperPos", "aoeThreshold" }) do MageCoachDB[k] = nil end
+    MageCoachCharDB.path = nil
 end
 
 ------------------------------------------------------------------------
@@ -705,7 +554,6 @@ local ev = CreateFrame("Frame")
 ev:RegisterEvent("ADDON_LOADED")
 ev:RegisterEvent("PLAYER_LOGIN")
 ev:RegisterEvent("PLAYER_LEVEL_UP")
-ev:RegisterEvent("CHARACTER_POINTS_CHANGED")
 ev:RegisterEvent("TRAINER_SHOW")
 ev:RegisterEvent("TRAINER_CLOSED")
 
@@ -718,16 +566,17 @@ ev:SetScript("OnEvent", function(_, event, arg1)
             if MageCoachDB.pins == nil then MageCoachDB.pins = true end
             MageCoachDB.customPins = MageCoachDB.customPins or {}
             MC.tab = MageCoachDB.tab or 1
+            if MC.tab > #TABS then MC.tab = 1 end
         end
-        MC:TryHookTalentFrames()
     elseif event == "PLAYER_LOGIN" then
-        MC:TryHookTalentFrames()
+        if not MageCoachCharDB.school and MC:IsMage() then MageCoachCharDB.school = MC:School() end
+        Cleanup()
         MC:CreateMinimapButton()
         if MC.InitMap then MC:InitMap() end
-        if MC.InitRotation then MC:InitRotation() end
+        if MC.InitRange then MC:InitRange() end
         if MC.InitPower then MC:InitPower() end
         if MC:IsMage() then
-            Print("loaded. /mc to open, /mc help for commands. Path: " .. C(MC:Path().color, MC:Path().name))
+            Print("loaded. /mc to open, /mc help for commands. Distance meter shows when you target an enemy (/mc unlock to move it).")
         end
     elseif event == "PLAYER_LEVEL_UP" then
         -- UnitLevel can lag behind this event, so preview the new level for the message.
@@ -736,8 +585,6 @@ ev:SetScript("OnEvent", function(_, event, arg1)
             MC:Refresh()
             if MC.RefreshMap then MC:RefreshMap() end
         end)
-    elseif event == "CHARACTER_POINTS_CHANGED" then
-        MC:Refresh()
     elseif event == "TRAINER_SHOW" then
         local _, class = UnitClass("player")
         -- Only pop up at mage trainers: IsTradeskillTrainer exists on Classic clients.
