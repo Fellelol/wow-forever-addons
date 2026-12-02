@@ -3,7 +3,7 @@
 --
 -- The game never tells addons the exact distance to a mob, so the meter brackets it with range checks:
 -- every ranged spell you know (the game's own range, talents included), the interact distances and,
--- out of combat, items with a use range (5/10/20/30/35 yd on Forever). The readout shows the bracket,
+-- out of combat, items with a use range (5/10/20/25/30/35 yd on Forever). The readout shows the bracket,
 -- e.g. "20-25 yd"; the dot moves to the edge the target just crossed and drifts to the middle.
 local _, MC = ...
 
@@ -53,6 +53,7 @@ local PROBE_ITEMS = {
     { 10699, 10 }, -- Yeh'kinya's Bramble
     { 13180, 10 }, -- Stratholme Holy Water
     { 10645, 20 }, -- Gnomish Death Ray
+    { 13289, 25 }, -- Egan's Blaster
     { 835, 30 },   -- Large Rope Net
     { 7734, 30 },  -- Six Demon Bag
     { 18904, 35 }, -- Zorbin's Ultra-Shrinker
@@ -210,6 +211,39 @@ end
 local function RequestItems()
     if not (C_Item and C_Item.RequestLoadItemDataByID) then return end
     for _, it in ipairs(PROBE_ITEMS) do pcall(C_Item.RequestLoadItemDataByID, it[1]) end
+end
+
+local function ItemName(id)
+    local fn = (C_Item and C_Item.GetItemNameByID) or GetItemInfo
+    if type(fn) ~= "function" then return nil end
+    local ok, n = pcall(fn, id)
+    if ok and type(n) == "string" then return n end
+end
+
+-- /mc range test <item ids>: what the game says about each item on your target. Only items that show
+-- a range AND + or - can be used as range checks.
+function MC:RangeTest(rest)
+    local P = MC.Print
+    local ids = {}
+    for n in rest:gmatch("%d+") do tinsert(ids, tonumber(n)) end
+    if #ids == 0 then P("Usage: /mc range test <item id> [more ids]  (the number in the Wowhead link)") return end
+    if not UnitExists("target") then P("Target an enemy first, out of combat.") return end
+    if InCombat() then P("Item checks only work out of combat.") return end
+    local loading = false
+    for _, id in ipairs(ids) do
+        if C_Item and C_Item.RequestLoadItemDataByID then pcall(C_Item.RequestLoadItemDataByID, id) end
+        local it = { id, 0 }
+        ItemYards(it)
+        local r = ItemInRange(id, "target")
+        local name = ItemName(id)
+        if not name then loading = true end
+        local verdict = (it.game and r ~= nil) and "|cff40ff40usable|r"
+            or it.game and "|cffff6060no answer on a target|r" or "|cff808080no range|r"
+        P(format("  %s (%d): range %s, %s -> %s", name or "unknown item", id,
+            it.game and (floor(it.game + 0.5) .. " yd") or "-",
+            r == true and "|cff40ff40+|r" or r == false and "|cffff6060-|r" or "|cff808080?|r", verdict))
+    end
+    if loading then P("  some items weren't loaded yet: run the same command once more") end
 end
 
 local lastHidden = 0
@@ -753,6 +787,10 @@ end
 function MC:RangeCommand(cmd, rest)
     local cfg, c = Cfg(), ConeCfg()
     local P = MC.Print
+    if cmd == "range" and rest:lower():match("^test") then
+        MC:RangeTest(rest:sub(5))
+        return
+    end
     if cmd == "range" and rest:lower() == "watch" then
         watching = not watching
         wipe(watchState); watchGuid = nil
@@ -845,7 +883,7 @@ function MC:RangeCommand(cmd, rest)
     elseif sub == "icon" and tonumber(args) then
         cfg.icon = min(48, max(12, tonumber(args)))
     else
-        P("Usage: /mc range add|del|reset|list|zones|max|height|icon|icons|watch|on|off  (see the Range page: /mc range)")
+        P("Usage: /mc range add|del|reset|list|zones|max|height|icon|icons|watch|test|on|off  (see the Range page: /mc range)")
         return
     end
     Relayout()
