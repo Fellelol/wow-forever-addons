@@ -3,7 +3,7 @@
 --
 -- The game never tells addons the exact distance to a mob, so the meter brackets it with range checks:
 -- every ranged spell you know (the game's own range, talents included), the interact distances and,
--- out of combat, items with a use range (5/8/10/15/20/25/30/35/40 yd). The readout shows the bracket,
+-- out of combat, items with a use range (5/10/20/30/35 yd on Forever). The readout shows the bracket,
 -- e.g. "20-25 yd"; the dot moves to the edge the target just crossed and drifts to the middle.
 local _, MC = ...
 
@@ -50,18 +50,12 @@ local INTERACT = { { 2, 8 }, { 4, 28 } }
 -- clients block item range checks on enemies in combat.
 local PROBE_ITEMS = {
     { 8149, 5 },   -- Voodoo Charm
-    { 34368, 8 },  -- Attuned Crystal Cores
-    { 33278, 8 },  -- Burning Torch
-    { 32321, 10 }, -- Sparrowhawk Net
-    { 33069, 15 }, -- Sturdy Rope
+    { 10699, 10 }, -- Yeh'kinya's Bramble
+    { 13180, 10 }, -- Stratholme Holy Water
     { 10645, 20 }, -- Gnomish Death Ray
-    { 24268, 25 }, -- Netherweave Net
-    { 41509, 25 }, -- Frostweave Net
     { 835, 30 },   -- Large Rope Net
     { 7734, 30 },  -- Six Demon Bag
-    { 24269, 35 }, -- Heavy Netherweave Net
     { 18904, 35 }, -- Zorbin's Ultra-Shrinker
-    { 28767, 40 }, -- The Decapitator
 }
 
 local ZONE_COLORS = {
@@ -185,6 +179,10 @@ local function BuildProbes()
     sort(probes, function(a, b) return a.yards < b.yards end)
 end
 
+local function InCombat()
+    return (type(InCombatLockdown) == "function" and InCombatLockdown()) or UnitAffectingCombat("player")
+end
+
 local function ItemInRange(id, unit)
     local fn = (C_Item and C_Item.IsItemInRange) or IsItemInRange
     if type(fn) ~= "function" then return nil end
@@ -212,10 +210,6 @@ end
 local function RequestItems()
     if not (C_Item and C_Item.RequestLoadItemDataByID) then return end
     for _, it in ipairs(PROBE_ITEMS) do pcall(C_Item.RequestLoadItemDataByID, it[1]) end
-end
-
-local function InCombat()
-    return (type(InCombatLockdown) == "function" and InCombatLockdown()) or UnitAffectingCombat("player")
 end
 
 local lastHidden = 0
@@ -501,7 +495,8 @@ local function Estimate(lo, hi, dt)
     local top = hi or (lo + 3)
     -- a bracket inside the close spot (e.g. 5-8 yd): park the dot in the middle of the spot
     if hi and lo >= layout.near - 0.01 and hi <= layout.close + 0.01 then
-        estYards = (layout.near + layout.close) / 2
+        local spot = (layout.near + layout.close) / 2
+        estYards = (spot >= lo and spot <= hi) and spot or (lo + hi) / 2
         return estYards
     end
     local mid = (lo + top) / 2
