@@ -2,8 +2,9 @@
 -- target, a few spell icons at the yards they reach, and a soft curved Cone of Cold band in front of you.
 --
 -- The game never tells addons the exact distance to a mob, so the meter brackets it with range checks:
--- every ranged spell you know (the game's own range, talents included) plus the interact distances.
--- The dot sits in the middle of that bracket and the readout shows it, e.g. "20-28 yd".
+-- every ranged spell you know (the game's own range, talents included), the interact distances and,
+-- out of combat, items with a use range (5/8/10/15/20/25/30/35/40 yd). The readout shows the bracket,
+-- e.g. "20-25 yd"; the dot moves to the edge the target just crossed and drifts to the middle.
 local _, MC = ...
 
 local floor, max, min, abs = math.floor, math.max, math.min, math.abs
@@ -41,8 +42,27 @@ local PROBE_SPELLS = {
     "Counterspell", "Pyroblast", "Frostfire Bolt", "Arcane Blast", "Arcane Wrath", "Shoot", "Slow",
     "Detect Magic",
 }
--- CheckInteractDistance indexes: 3 = duel (~10 yd), 2 = trade (~11 yd), 4 = follow (~28 yd).
-local INTERACT = { { 3, 10 }, { 2, 11 }, { 4, 28 } }
+-- CheckInteractDistance on WoW Forever (measured with /mc range watch): trade, duel and pet duel all
+-- flip at the same spot, about 8 yd; inspect and follow flip together at about 28 yd.
+local INTERACT = { { 2, 8 }, { 4, 28 } }
+-- Items with a use range on enemies (the same trick range-check libraries use; you don't need to own
+-- them). Items this client doesn't know simply give no answer. Only asked out of combat: Retail-based
+-- clients block item range checks on enemies in combat.
+local PROBE_ITEMS = {
+    { 8149, 5 },   -- Voodoo Charm
+    { 34368, 8 },  -- Attuned Crystal Cores
+    { 33278, 8 },  -- Burning Torch
+    { 32321, 10 }, -- Sparrowhawk Net
+    { 33069, 15 }, -- Sturdy Rope
+    { 10645, 20 }, -- Gnomish Death Ray
+    { 24268, 25 }, -- Netherweave Net
+    { 41509, 25 }, -- Frostweave Net
+    { 835, 30 },   -- Large Rope Net
+    { 7734, 30 },  -- Six Demon Bag
+    { 24269, 35 }, -- Heavy Netherweave Net
+    { 18904, 35 }, -- Zorbin's Ultra-Shrinker
+    { 28767, 40 }, -- The Decapitator
+}
 
 local ZONE_COLORS = {
     { 0.62, 0.60, 0.58 }, -- too close (under 7 yd): the mob is on you
@@ -165,6 +185,23 @@ local function BuildProbes()
     sort(probes, function(a, b) return a.yards < b.yards end)
 end
 
+local function ItemInRange(id, unit)
+    local fn = (C_Item and C_Item.IsItemInRange) or IsItemInRange
+    if type(fn) ~= "function" then return nil end
+    local ok, v = pcall(fn, id, unit)
+    if not ok or IsSecret(v) then return nil end
+    if v == 1 or v == true then return true elseif v == 0 or v == false then return false end
+end
+
+local function RequestItems()
+    if not (C_Item and C_Item.RequestLoadItemDataByID) then return end
+    for _, it in ipairs(PROBE_ITEMS) do pcall(C_Item.RequestLoadItemDataByID, it[1]) end
+end
+
+local function InCombat()
+    return (type(InCombatLockdown) == "function" and InCombatLockdown()) or UnitAffectingCombat("player")
+end
+
 local lastHidden = 0
 -- Returns lo, hi: the target is further than lo and no further than hi (hi nil = beyond every check).
 -- Returns nil when nothing could be measured.
@@ -189,6 +226,9 @@ function MC:TargetDistance(unit)
             local ok, r = pcall(CheckInteractDistance, unit, ix[1])
             if ok and not IsSecret(r) then result(ix[2], r and true or false) end
         end
+    end
+    if not InCombat() then
+        for _, it in ipairs(PROBE_ITEMS) do result(it[2], ItemInRange(it[1], unit)) end
     end
     if not any then return nil end
     if hi and hi < lo then hi = lo end -- checks measure slightly differently; trust the larger
@@ -226,6 +266,7 @@ local hud
 local icons = {}
 local layout = { maxY = 40, near = 7, close = 10, far = 30, radius = 150 }
 local dotYards, dotColor = nil, { 1, 1, 1 }
+local estYards -- best guess inside the current bracket (see Estimate)
 
 -- 1 too close (under near), 2 close spot (near to close), 3 in range, 4 out of range
 local function ZoneOf(yards)
@@ -434,13 +475,32 @@ local function SetIconState(f, state, isHidden, hidden)
     f.tex:SetDesaturated(state <= 0)
 end
 
+-- The checks only say "between lo and hi". When the bracket changes the target has just crossed one of
+-- its edges, so the guess jumps to that edge (not the middle) and then drifts slowly to the middle.
+-- That makes the dot follow a mob walking in quite closely even when the brackets are wide.
+local function Estimate(lo, hi, dt)
+    local top = hi or (lo + 3)
+    local mid = (lo + top) / 2
+    local inset = min(0.5, (top - lo) / 4)
+    if not estYards then
+        estYards = mid
+    elseif estYards < lo + inset then
+        estYards = lo + inset
+    elseif estYards > top - inset then
+        estYards = top - inset
+    else
+        estYards = estYards + (mid - estYards) * min(1, (dt or 0.03) * 0.5)
+    end
+    return min(estYards, layout.maxY)
+end
+
 local function UpdateHUD(dt)
     local cfg = Cfg()
     local unlocked = MageCoachDB.hudUnlocked
     local hasTarget = HasEnemyTarget()
     if not cfg.on or not MC:IsMage() or not (hasTarget or unlocked) then
         hud:Hide()
-        dotYards = nil
+        dotYards, estYards = nil, nil
         return nil
     end
     if not hud:IsShown() then hud:Show() end
@@ -451,7 +511,7 @@ local function UpdateHUD(dt)
 
     local dot, want, text = hud.dot, nil, nil
     if lo then
-        want = hi and (lo + hi) / 2 or min(lo + 3, layout.maxY)
+        want = Estimate(lo, hi, dt)
         if hi and hi > lo then text = format("%d-%d yd", lo, hi)
         elseif hi then text = format("%d yd", hi)
         else text = format(">%d yd", lo) end
@@ -629,9 +689,58 @@ local function FindSpell(list, name)
     for i, e in ipairs(list) do if e.name:lower() == name:lower() then return i, e end end
 end
 
+------------------------------------------------------------------------
+-- Watch mode: prints every range check that flips on your target, in order, so you can see where
+-- each interact distance really sits on this client (walk slowly toward or away from a mob).
+------------------------------------------------------------------------
+local INTERACT_NAMES = { "inspect", "trade", "duel", "follow", "pet duel" }
+local watching, watchState, watchGuid = false, {}, nil
+
+local function WatchChecks(unit)
+    local out = {}
+    for _, p in ipairs(probes) do
+        local r = SpellInRange(p.name, unit)
+        if not IsSecret(r) and r ~= nil then out[p.name .. " (" .. floor(p.yards + 0.5) .. ")"] = r and true or false end
+    end
+    if type(CheckInteractDistance) == "function" then
+        for i, n in ipairs(INTERACT_NAMES) do
+            local ok, r = pcall(CheckInteractDistance, unit, i)
+            if ok and not IsSecret(r) then out[n] = r and true or false end
+        end
+    end
+    if not InCombat() then
+        for _, it in ipairs(PROBE_ITEMS) do
+            local r = ItemInRange(it[1], unit)
+            if r ~= nil then out["item " .. it[2]] = r end
+        end
+    end
+    return out
+end
+
+local function WatchTick()
+    if not watching or not UnitExists("target") then return end
+    local guid = UnitGUID and UnitGUID("target")
+    if guid ~= watchGuid then watchGuid = guid; wipe(watchState) end
+    local now, ins, outs = WatchChecks("target"), {}, {}
+    for k, v in pairs(now) do
+        if watchState[k] ~= nil and watchState[k] ~= v then tinsert(v and ins or outs, k) end
+        watchState[k] = v
+    end
+    sort(ins); sort(outs)
+    if #ins > 0 then MC.Print("|cff40ff40in:|r " .. table.concat(ins, ", ")) end
+    if #outs > 0 then MC.Print("|cffff6060out:|r " .. table.concat(outs, ", ")) end
+end
+
 function MC:RangeCommand(cmd, rest)
     local cfg, c = Cfg(), ConeCfg()
     local P = MC.Print
+    if cmd == "range" and rest:lower() == "watch" then
+        watching = not watching
+        wipe(watchState); watchGuid = nil
+        P(watching and "Range watch on: target a mob out of combat and walk slowly toward it. Every check that flips is printed in order. /mc range watch again to stop."
+            or "Range watch off.")
+        return
+    end
     if cmd == "unlock" or cmd == "lock" then
         MageCoachDB.hudUnlocked = (cmd == "unlock")
         P(MageCoachDB.hudUnlocked and "Unlocked: drag the distance meter and the cone overlay, then /mc lock."
@@ -717,7 +826,7 @@ function MC:RangeCommand(cmd, rest)
     elseif sub == "icon" and tonumber(args) then
         cfg.icon = min(48, max(12, tonumber(args)))
     else
-        P("Usage: /mc range add|del|reset|list|zones|max|height|icon|icons|on|off  (see the Range page: /mc range)")
+        P("Usage: /mc range add|del|reset|list|zones|max|height|icon|icons|watch|on|off  (see the Range page: /mc range)")
         return
     end
     Relayout()
@@ -731,9 +840,32 @@ function MC:RangeDebug()
     local names = {}
     for _, p in ipairs(probes) do tinsert(names, p.name .. " " .. p.yards) end
     P("  range checks: " .. (#names > 0 and table.concat(names, ", ") or "none (no ranged spells known?)"))
+    local fn = (C_Item and C_Item.IsItemInRange) or IsItemInRange
+    if type(fn) ~= "function" then
+        P("  item checks: |cffff6060no IsItemInRange|r")
+    elseif InCombat() then
+        P("  item checks: |cffffff00skipped in combat|r (the client blocks them on enemies)")
+    elseif UnitExists("target") then
+        local parts = {}
+        for _, it in ipairs(PROBE_ITEMS) do
+            local r = ItemInRange(it[1], "target")
+            tinsert(parts, it[2] .. (r == true and "|cff40ff40+|r" or r == false and "|cffff6060-|r" or "|cff808080?|r"))
+        end
+        P("  item checks (+ in, - out, ? no answer): " .. table.concat(parts, " "))
+    else
+        P("  item checks: target an enemy to test them")
+    end
     if UnitExists("target") then
         local lo, hi = MC:TargetDistance("target")
         P("  target: " .. (lo and (hi and format("%d-%d yd", lo, hi) or format(">%d yd", lo)) or "can't measure"))
+    end
+    if type(CheckInteractDistance) == "function" and UnitExists("target") then
+        local parts = {}
+        for i, n in ipairs(INTERACT_NAMES) do
+            local ok, r = pcall(CheckInteractDistance, "target", i)
+            tinsert(parts, n .. (not ok and "|cff808080?|r" or r and "|cff40ff40+|r" or "|cffff6060-|r"))
+        end
+        P("  interact (" .. #INTERACT_NAMES .. "): " .. table.concat(parts, " "))
     end
     if GetTime() - lastHidden < 30 then P("  |cffffff00some range results were hidden by the client in the last 30 s|r") end
 end
@@ -745,6 +877,7 @@ function MC:InitRange()
     Cfg(); ConeCfg()
     if not self:IsMage() then return end
     BuildProbes()
+    RequestItems()
     CreateHUD()
     CreateCone()
     self:LayoutHUD()
@@ -759,6 +892,7 @@ function MC:InitRange()
         if not ok then MC.rangeError = lo; lo, hi = nil, nil end
         MC.rangeHidden = (GetTime() - lastHidden) < 5
         pcall(UpdateCone, lo, hi)
+        pcall(WatchTick)
         elapsed = 0
     end)
 
@@ -769,7 +903,7 @@ function MC:InitRange()
     ev:RegisterEvent("PLAYER_TARGET_CHANGED")
     local pending
     ev:SetScript("OnEvent", function(_, event)
-        if event == "PLAYER_TARGET_CHANGED" then dotY = nil return end
+        if event == "PLAYER_TARGET_CHANGED" then dotYards, estYards = nil, nil return end
         -- spell ranges change with talents and new ranks; these events come in bursts
         if pending then return end
         pending = true
