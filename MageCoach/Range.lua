@@ -1,16 +1,15 @@
--- Range HUD: a vertical distance meter beside the screen centre with a glowing dot for your target,
--- spell icons at the yards they reach, and a faint Cone of Cold width overlay in front of you.
+-- Range HUD: a segmented arc beside your character (closest at the top) with a sharp dot for your
+-- target, a few spell icons at the yards they reach, and a soft curved Cone of Cold band in front of you.
 --
 -- The game never tells addons the exact distance to a mob, so the meter brackets it with range checks:
--- every ranged spell you know (the game's own range, talents included) plus the interact distances.
--- The dot sits in the middle of that bracket and the readout shows it, e.g. "20-28 yd".
+-- every ranged spell you know (the game's own range, talents included), the interact distances and,
+-- out of combat, items with a use range (5/10/20/30/35 yd on Forever). The readout shows the bracket,
+-- e.g. "20-25 yd"; the dot moves to the edge the target just crossed and drifts to the middle.
 local _, MC = ...
 
 local floor, max, min, abs = math.floor, math.max, math.min, math.abs
 local format, tinsert, sort = string.format, table.insert, table.sort
 
-local WHITE = "Interface\\Buttons\\WHITE8X8"
-local ROUND_MASK = "Interface\\CharacterFrame\\TempPortraitAlphaMask"
 
 ------------------------------------------------------------------------
 -- Settings
@@ -43,15 +42,29 @@ local PROBE_SPELLS = {
     "Counterspell", "Pyroblast", "Frostfire Bolt", "Arcane Blast", "Arcane Wrath", "Shoot", "Slow",
     "Detect Magic",
 }
--- CheckInteractDistance indexes: 3 = duel (~10 yd), 2 = trade (~11 yd), 4 = follow (~28 yd).
-local INTERACT = { { 3, 10 }, { 2, 11 }, { 4, 28 } }
+-- CheckInteractDistance on WoW Forever (measured with /mc range watch): trade, duel and pet duel all
+-- flip at the same spot, about 8 yd; inspect and follow flip together at about 28 yd.
+local INTERACT = { { 2, 8 }, { 4, 28 } }
+-- Items with a use range on enemies (the same trick range-check libraries use; you don't need to own
+-- them). Items this client doesn't know simply give no answer. Only asked out of combat: Retail-based
+-- clients block item range checks on enemies in combat.
+local PROBE_ITEMS = {
+    { 8149, 5 },   -- Voodoo Charm
+    { 10699, 10 }, -- Yeh'kinya's Bramble
+    { 13180, 10 }, -- Stratholme Holy Water
+    { 10645, 20 }, -- Gnomish Death Ray
+    { 835, 30 },   -- Large Rope Net
+    { 7734, 30 },  -- Six Demon Bag
+    { 18904, 35 }, -- Zorbin's Ultra-Shrinker
+}
 
 local ZONE_COLORS = {
-    { 1.00, 0.30, 0.18 }, -- close: Nova / Cone / Explosion range, and the mob is on you
-    { 0.25, 0.95, 0.55 }, -- in range of your spells
-    { 0.35, 0.55, 1.00 }, -- out of range
+    { 0.62, 0.60, 0.58 }, -- too close (under 5 yd): the mob is on you
+    { 1.00, 0.45, 0.26 }, -- the close spot (5-10 yd): Nova / Cone / Explosion range
+    { 0.36, 0.86, 0.70 }, -- in range of your spells
+    { 0.42, 0.48, 0.60 }, -- out of range
 }
-local CONE_COLOR = { 0.55, 0.85, 1.00 }
+local CONE_COLOR = { 0.45, 0.85, 0.75 }
 
 local function CopyDefaults()
     local t = {}
@@ -66,7 +79,7 @@ local function Cfg()
     r.spells = r.spells or CopyDefaults()
     r.height = r.height or 230
     r.width = r.width or 10
-    r.icon = r.icon or 22
+    if r.icon == nil or r.icon == 22 then r.icon = 16 end -- 22 was the old default; the arc uses smaller icons
     r.pos = r.pos or { "CENTER", "CENTER", 96, 12 }
     return r
 end
@@ -166,6 +179,39 @@ local function BuildProbes()
     sort(probes, function(a, b) return a.yards < b.yards end)
 end
 
+local function InCombat()
+    return (type(InCombatLockdown) == "function" and InCombatLockdown()) or UnitAffectingCombat("player")
+end
+
+local function ItemInRange(id, unit)
+    local fn = (C_Item and C_Item.IsItemInRange) or IsItemInRange
+    if type(fn) ~= "function" then return nil end
+    local ok, v = pcall(fn, id, unit)
+    if not ok or IsSecret(v) then return nil end
+    if v == 1 or v == true then return true elseif v == 0 or v == false then return false end
+end
+
+-- The range the game gives the item's use spell (more reliable than the table), else the table value.
+local function ItemYards(it)
+    if it.game == nil then
+        local getSpell = (C_Item and C_Item.GetItemSpell) or GetItemSpell
+        if type(getSpell) == "function" then
+            local ok, _, spellID = pcall(getSpell, it[1])
+            if ok and spellID and not IsSecret(spellID) then
+                local info = SpellInfo(spellID)
+                local r = info and info.maxRange
+                it.game = (type(r) == "number" and not IsSecret(r) and r > 0) and r or false
+            end
+        end
+    end
+    return it.game or it[2]
+end
+
+local function RequestItems()
+    if not (C_Item and C_Item.RequestLoadItemDataByID) then return end
+    for _, it in ipairs(PROBE_ITEMS) do pcall(C_Item.RequestLoadItemDataByID, it[1]) end
+end
+
 local lastHidden = 0
 -- Returns lo, hi: the target is further than lo and no further than hi (hi nil = beyond every check).
 -- Returns nil when nothing could be measured.
@@ -191,45 +237,74 @@ function MC:TargetDistance(unit)
             if ok and not IsSecret(r) then result(ix[2], r and true or false) end
         end
     end
+    if not InCombat() then
+        for _, it in ipairs(PROBE_ITEMS) do
+            local r = ItemInRange(it[1], unit)
+            if r ~= nil then result(ItemYards(it), r) end
+        end
+    end
     if not any then return nil end
     if hi and hi < lo then hi = lo end -- checks measure slightly differently; trust the larger
     return lo, hi
 end
 
 ------------------------------------------------------------------------
--- Small drawing helpers
+-- Drawing helpers
 ------------------------------------------------------------------------
-local function Gradient(tex, r, g, b, aBottom, aTop)
-    if tex.SetGradient and CreateColor then
-        if pcall(tex.SetGradient, tex, "VERTICAL", CreateColor(r, g, b, aBottom), CreateColor(r, g, b, aTop)) then return end
-    end
-    if tex.SetGradientAlpha then
-        if pcall(tex.SetGradientAlpha, tex, "VERTICAL", r, g, b, aBottom, r, g, b, aTop) then return end
-    end
-    tex:SetVertexColor(r, g, b, (aBottom + aTop) / 2)
-end
-
-local function Round(tex)
-    if tex.SetMask then pcall(tex.SetMask, tex, ROUND_MASK) end
-end
+local MEDIA = "Interface\\AddOns\\MageCoach\\Media\\"
+local SPAN = math.rad(50) -- the arc runs from +50 degrees (top) to -50 degrees (bottom)
 
 local function Lerp(a, b, t) return a + (b - a) * t end
 
+local function Tex(parent, layer, file, blend, sub)
+    local t = parent:CreateTexture(nil, layer, nil, sub)
+    t:SetTexture(MEDIA .. file)
+    if blend then t:SetBlendMode(blend) end
+    return t
+end
+
+local function Rotate(tex, radians)
+    if tex.SetRotation then pcall(tex.SetRotation, tex, radians) end
+end
+
+local function Hex(c, text)
+    return format("|cff%02x%02x%02x%s|r", floor(c[1] * 255), floor(c[2] * 255), floor(c[3] * 255), text)
+end
+
 ------------------------------------------------------------------------
--- Distance meter
+-- Distance meter: a segmented arc curving around your character, closest at the top.
+-- One pip per yard; pips light up from the top down to your target's distance.
 ------------------------------------------------------------------------
 local hud
 local icons = {}
-local layout = { maxY = 40, close = 10, far = 30 }
-local dotY, dotColor = nil, { 1, 1, 1 }
+local layout = { maxY = 40, near = 5, close = 10, far = 30, radius = 150 }
+local dotYards, dotColor = nil, { 1, 1, 1 }
+local estYards -- best guess inside the current bracket (see Estimate)
 
-local function YardsToY(yards)
-    return min(max(yards, 0), layout.maxY) / layout.maxY * Cfg().height
+-- 1 too close (under near), 2 close spot (near to close), 3 in range, 4 out of range
+local function ZoneOf(yards)
+    if yards < layout.near then return 1 elseif yards <= layout.close then return 2
+    elseif yards <= layout.far then return 3 end
+    return 4
 end
 
-local function ZoneOf(yards)
-    if yards <= layout.close then return 1 elseif yards <= layout.far then return 2 end
-    return 3
+-- 0 yd at the top of the arc, maxY at the bottom
+local function AngleOf(yards)
+    local t = min(max(yards, 0), layout.maxY) / layout.maxY
+    return SPAN - 2 * SPAN * t
+end
+
+-- a point at `angle` on a circle of radius r around the arc's centre, relative to the hud's centre
+-- (the middle of the arc sits on the hud's centre; the arc's centre is to the left, near you)
+local function ArcXY(angle, r)
+    r = r or layout.radius
+    return -layout.radius + r * math.cos(angle), r * math.sin(angle)
+end
+
+local function Place(region, angle, r)
+    local x, y = ArcXY(angle, r)
+    region:ClearAllPoints()
+    region:SetPoint("CENTER", hud, "CENTER", x, y)
 end
 
 local function SavePos(f, key)
@@ -250,122 +325,56 @@ local function CreateIcon(i)
     f.tex = f:CreateTexture(nil, "ARTWORK")
     f.tex:SetAllPoints()
     f.tex:SetTexCoord(0.08, 0.92, 0.08, 0.92)
-    f.border = f:CreateTexture(nil, "BACKGROUND")
-    f.border:SetPoint("TOPLEFT", -1, 1)
-    f.border:SetPoint("BOTTOMRIGHT", 1, -1)
-    f.border:SetTexture(WHITE)
-    f.border:SetVertexColor(0, 0, 0, 0.85)
-    f.glow = f:CreateTexture(nil, "OVERLAY")
-    f.glow:SetPoint("TOPLEFT", -6, 6)
-    f.glow:SetPoint("BOTTOMRIGHT", 6, -6)
-    f.glow:SetTexture("Interface\\Buttons\\UI-ActionButton-Border")
-    f.glow:SetBlendMode("ADD")
-    f.glow:SetAlpha(0)
     icons[i] = f
     return f
 end
 
+local function CreatePip(i)
+    local p = {}
+    p.tex = Tex(hud, "ARTWORK", "pip")
+    hud.pips[i] = p
+    return p
+end
+
 local function CreateHUD()
     if hud then return hud end
-    local cfg = Cfg()
     hud = CreateFrame("Frame", "MageCoachRangeHUD", UIParent)
     hud:SetFrameStrata("MEDIUM")
     MakeMovable(hud, Cfg)
-
-    -- soft dark backing that fades out at both ends
-    hud.shadow = hud:CreateTexture(nil, "BACKGROUND", nil, -8)
-    hud.shadow:SetPoint("TOPLEFT", -8, 14)
-    hud.shadow:SetPoint("BOTTOMRIGHT", 8, -14)
-    hud.shadow:SetTexture(WHITE)
-    hud.shadow:SetVertexColor(0, 0, 0, 0.35)
-
-    hud.frame = hud:CreateTexture(nil, "BACKGROUND", nil, -7)
-    hud.frame:SetPoint("TOPLEFT", -1, 1)
-    hud.frame:SetPoint("BOTTOMRIGHT", 1, -1)
-    hud.frame:SetTexture(WHITE)
-    hud.frame:SetVertexColor(0, 0, 0, 0.9)
-
-    hud.zones, hud.lines = {}, {}
+    hud.pips, hud.labels = {}, {}
     for i = 1, 3 do
-        local z = hud:CreateTexture(nil, "BORDER")
-        z:SetTexture(WHITE)
-        hud.zones[i] = z
-        local l = hud:CreateTexture(nil, "ARTWORK")
-        l:SetTexture(WHITE)
-        l:SetHeight(1)
-        hud.lines[i] = l
-    end
-
-    -- the measured bracket (where the mob could be)
-    hud.bracket = hud:CreateTexture(nil, "ARTWORK")
-    hud.bracket:SetTexture(WHITE)
-    hud.bracket:SetBlendMode("ADD")
-
-    -- zone limit labels
-    hud.labels = {}
-    for i = 1, 3 do
-        local fs = hud:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-        fs:SetPoint("RIGHT", hud, "LEFT", -6, 0)
+        local fs = hud:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+        fs:SetShadowOffset(1, -1)
         hud.labels[i] = fs
     end
 
-    -- the dot: a soft halo, a pulsing ring and a bright core
+    -- the dot: a pulsing ring and a bright core
     local dot = CreateFrame("Frame", nil, hud)
     dot:SetSize(1, 1)
     dot:SetFrameLevel(hud:GetFrameLevel() + 5)
-    dot.halo = dot:CreateTexture(nil, "BACKGROUND")
-    dot.halo:SetSize(42, 42)
-    dot.halo:SetPoint("CENTER")
-    dot.halo:SetTexture(WHITE)
-    Round(dot.halo)
-    dot.halo:SetBlendMode("ADD")
-    -- the ring lives on its own frame so it can pulse without the core blinking
-    dot.ringFrame = CreateFrame("Frame", nil, dot)
+    dot.ringFrame = CreateFrame("Frame", nil, dot) -- own frame so it can pulse without the core blinking
     dot.ringFrame:SetSize(1, 1)
     dot.ringFrame:SetPoint("CENTER")
-    dot.ring = dot.ringFrame:CreateTexture(nil, "BORDER")
+    dot.ring = Tex(dot.ringFrame, "BORDER", "ring")
     dot.ring:SetSize(22, 22)
     dot.ring:SetPoint("CENTER")
-    dot.ring:SetTexture(WHITE)
-    Round(dot.ring)
-    dot.ring:SetBlendMode("ADD")
-    dot.edge = dot:CreateTexture(nil, "ARTWORK")
-    dot.edge:SetSize(15, 15)
-    dot.edge:SetPoint("CENTER")
-    dot.edge:SetTexture(WHITE)
-    Round(dot.edge)
-    dot.edge:SetVertexColor(0, 0, 0, 0.9)
-    dot.core = dot:CreateTexture(nil, "OVERLAY")
-    dot.core:SetSize(12, 12)
+    dot.core = Tex(dot, "OVERLAY", "dot")
+    dot.core:SetSize(11, 11)
     dot.core:SetPoint("CENTER")
-    dot.core:SetTexture(WHITE)
-    Round(dot.core)
-    dot.shine = dot:CreateTexture(nil, "OVERLAY", nil, 1)
-    dot.shine:SetSize(5, 5)
-    dot.shine:SetPoint("CENTER", -2, 2)
-    dot.shine:SetTexture(WHITE)
-    Round(dot.shine)
-    dot.shine:SetVertexColor(1, 1, 1, 0.85)
     if dot.ringFrame.CreateAnimationGroup then
         local ag = dot.ringFrame:CreateAnimationGroup()
         ag:SetLooping("BOUNCE")
         local a = ag:CreateAnimation("Alpha")
-        if a.SetFromAlpha then a:SetFromAlpha(0.95); a:SetToAlpha(0.15) end
-        a:SetDuration(0.7)
+        if a.SetFromAlpha then a:SetFromAlpha(0.9); a:SetToAlpha(0.2) end
+        a:SetDuration(0.8)
         a:SetSmoothing("IN_OUT")
         dot.pulse = ag
     end
-    dot.text = dot:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
-    dot.text:SetPoint("RIGHT", dot, "LEFT", -30, 0)
+    dot.text = hud:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
     dot.text:SetShadowOffset(1, -1)
     hud.dot = dot
 
-    hud.title = hud:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-    hud.title:SetPoint("BOTTOM", hud, "TOP", 0, 18)
-    hud.title:SetText("|cff69ccf0RANGE|r")
-
     hud.hint = hud:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    hud.hint:SetPoint("TOP", hud, "BOTTOM", 0, -18)
     hud.hint:SetText("|cff69ccf0drag me|r, then /mc lock")
 
     hud:Hide()
@@ -375,12 +384,16 @@ end
 function MC:LayoutHUD()
     if not hud then return end
     local cfg = Cfg()
+    -- radius from the meter's height: the arc spans 2 * radius * sin(50 deg) top to bottom
+    layout.radius = cfg.height / (2 * math.sin(SPAN))
     hud:ClearAllPoints()
     hud:SetPoint(cfg.pos[1], UIParent, cfg.pos[2], cfg.pos[3], cfg.pos[4])
-    hud:SetSize(cfg.width, cfg.height)
+    hud:SetSize(max(30, cfg.width * 3), cfg.height) -- the drag handle; the arc itself spills over
     hud:EnableMouse(MageCoachDB.hudUnlocked and true or false)
 
+    layout.near = cfg.near or 5
     layout.close = cfg.close or 10
+    if layout.near >= layout.close then layout.near = max(0, layout.close - 3) end
     -- which spells, and how far they reach
     local entries, longest = {}, 0
     for _, e in ipairs(cfg.spells) do
@@ -392,81 +405,69 @@ function MC:LayoutHUD()
         end
     end
     for _, p in ipairs(probes) do longest = max(longest, p.yards) end
-
     layout.far = cfg.far or (longest > layout.close and longest or 30)
     layout.maxY = cfg.max or (math.ceil((layout.far + 4) / 5) * 5)
     if layout.far >= layout.maxY then layout.maxY = layout.far + 4 end
 
-    -- zones, bottom to top
-    local bounds = { 0, layout.close, layout.far, layout.maxY }
+    -- pips: one per yard (fewer on very long meters), short radial dashes along the arc
+    local n = min(60, floor(layout.maxY + 0.5))
+    local step = 2 * SPAN / n
+    local along = max(2.5, layout.radius * step - 2) -- width along the arc, leaving a small gap
+    local radial = max(6, cfg.width)
+    for i, p in ipairs(hud.pips) do p.tex:Hide() end
+    for i = 1, n do
+        local p = hud.pips[i] or CreatePip(i)
+        local yards = (i - 0.5) * layout.maxY / n
+        local angle = AngleOf(yards)
+        p.yards, p.zone = yards, ZoneOf(yards)
+        p.tex:SetSize(along, radial)
+        Place(p.tex, angle)
+        Rotate(p.tex, angle - math.pi / 2) -- the pip's long side points away from the arc's centre
+        p.tex:Show()
+    end
+    hud.pipCount = n
+
+    -- zone limits: small numbers just outside the arc
+    local bounds = { layout.near, layout.close, layout.far }
     for i = 1, 3 do
-        local z, c = hud.zones[i], ZONE_COLORS[i]
-        local y0, y1 = YardsToY(bounds[i]), YardsToY(bounds[i + 1])
-        z:ClearAllPoints()
-        z:SetPoint("BOTTOMLEFT", hud, "BOTTOMLEFT", 0, y0)
-        z:SetPoint("TOPRIGHT", hud, "BOTTOMRIGHT", 0, max(y1, y0 + 1))
-        z.color = c
-        local l = hud.lines[i]
-        l:ClearAllPoints()
-        l:SetPoint("LEFT", hud, "BOTTOMLEFT", -4, y1)
-        l:SetPoint("RIGHT", hud, "BOTTOMRIGHT", 4, y1)
-        l:SetVertexColor(0, 0, 0, i < 3 and 0.9 or 0)
         local fs = hud.labels[i]
-        fs:ClearAllPoints()
-        fs:SetPoint("RIGHT", hud, "BOTTOMLEFT", -7, y1)
-        fs:SetText(i < 3 and format("|cff%02x%02x%02x%d|r", c[1] * 255, c[2] * 255, c[3] * 255, bounds[i + 1]) or "")
+        Place(fs, AngleOf(bounds[i]), layout.radius + radial / 2 + 10)
+        fs:SetText(Hex(ZONE_COLORS[i == 3 and 3 or 2], tostring(floor(bounds[i] + 0.5)))) -- 7 and 10 frame the close spot
     end
 
-    -- spell icons on the right, grouped by reach, nudged apart so they don't overlap
-    sort(entries, function(a, b) return a.yards < b.yards end)
-    local groups = {}
-    for _, e in ipairs(entries) do
-        local key = floor(e.yards + 0.5)
-        local g = groups[#groups]
-        if not g or g.yards ~= key then g = { yards = key, list = {} }; tinsert(groups, g) end
-        tinsert(g.list, e)
-    end
+    -- a few small spell icons further out, at the yards they reach, lit when the target is in range
     for _, f in ipairs(icons) do f:Hide() end
-    local size, n, lastY = cfg.icon, 0, -1000
-    for _, g in ipairs(groups) do
-        local exact = YardsToY(g.yards)
-        local y = max(exact, lastY + size + 3)
-        lastY = y
-        for j, e in ipairs(g.list) do
-            n = n + 1
-            local f = icons[n] or CreateIcon(n)
-            f:SetSize(size, size)
-            f:ClearAllPoints()
-            f:SetPoint("LEFT", hud, "BOTTOMRIGHT", 22 + (j - 1) * (size + 3), y)
-            f.tex:SetTexture(SpellIcon(e.name))
-            f.name, f.yards = e.name, e.yards
-            f:Show()
+    sort(entries, function(a, b) return a.yards < b.yards end)
+    if cfg.icons ~= false then
+        local size = cfg.icon
+        local groups = {}
+        for _, e in ipairs(entries) do
+            local key = floor(e.yards + 0.5)
+            local g = groups[#groups]
+            if not g or g.yards ~= key then g = { yards = key, list = {} }; tinsert(groups, g) end
+            tinsert(g.list, e)
+        end
+        local minStep = (size + 3) / (layout.radius + 40) -- keep rows from overlapping
+        local lastAngle, count = nil, 0
+        for _, g in ipairs(groups) do
+            local angle = AngleOf(g.yards)
+            if lastAngle and lastAngle - angle < minStep then angle = lastAngle - minStep end
+            lastAngle = angle
+            for j, e in ipairs(g.list) do
+                count = count + 1
+                local f = icons[count] or CreateIcon(count)
+                f:SetSize(size, size)
+                Place(f, angle, layout.radius + radial / 2 + 28 + (j - 1) * (size + 3))
+                f.tex:SetTexture(SpellIcon(e.name))
+                f.name, f.yards = e.name, e.yards
+                f:Show()
+            end
         end
     end
-    -- yard numbers beside the icon rows
-    hud.ticks = hud.ticks or {}
-    for _, t in ipairs(hud.ticks) do t.line:Hide(); t.fs:Hide() end
-    lastY = -1000
-    for i, g in ipairs(groups) do
-        local t = hud.ticks[i]
-        if not t then
-            t = { line = hud:CreateTexture(nil, "ARTWORK"), fs = hud:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall") }
-            t.line:SetTexture(WHITE)
-            hud.ticks[i] = t
-        end
-        local exact = YardsToY(g.yards)
-        local y = max(exact, lastY + size + 3)
-        lastY = y
-        t.line:ClearAllPoints()
-        t.line:SetSize(6, 1)
-        t.line:SetPoint("LEFT", hud, "BOTTOMRIGHT", 1, exact)
-        t.line:SetVertexColor(1, 1, 1, 0.5)
-        t.fs:ClearAllPoints()
-        t.fs:SetPoint("RIGHT", hud, "BOTTOMRIGHT", 20, y)
-        t.fs:SetText("|cffa0a0a0" .. g.yards .. "|r")
-        t.line:Show()
-        t.fs:Show()
-    end
+
+    local hx, hy = ArcXY(-SPAN)
+    hud.hint:ClearAllPoints()
+    hud.hint:SetPoint("TOP", hud, "CENTER", hx, hy - 16)
     self.rangeEntries = entries
 end
 
@@ -478,16 +479,38 @@ local function SetIconState(f, state, isHidden, hidden)
     -- state: 1 = in range, 0.5 = maybe, 0 = out of range
     -- hidden: a range result the client won't let addons read; the game can still apply it as alpha
     if isHidden and f.SetAlphaFromBoolean then
-        if pcall(f.SetAlphaFromBoolean, f, hidden, 1, 0.3) then
+        if pcall(f.SetAlphaFromBoolean, f, hidden, 0.95, 0.25) then
             f.tex:SetDesaturated(false)
-            f.glow:SetAlpha(0)
             return
         end
     end
-    f:SetAlpha(state >= 1 and 1 or (state > 0 and 0.75 or 0.3))
+    f:SetAlpha(state >= 1 and 0.95 or (state > 0 and 0.6 or 0.25))
     f.tex:SetDesaturated(state <= 0)
-    f.glow:SetAlpha(state >= 1 and 0.55 or 0)
-    if state >= 1 then f.glow:SetVertexColor(0.4, 1, 0.6) end
+end
+
+-- The checks only say "between lo and hi". When the bracket changes the target has just crossed one of
+-- its edges, so the guess jumps to that edge (not the middle) and then drifts slowly to the middle.
+-- That makes the dot follow a mob walking in quite closely even when the brackets are wide.
+local function Estimate(lo, hi, dt)
+    local top = hi or (lo + 3)
+    -- a bracket inside the close spot (e.g. 5-8 yd): park the dot in the middle of the spot
+    if hi and lo >= layout.near - 0.01 and hi <= layout.close + 0.01 then
+        local spot = (layout.near + layout.close) / 2
+        estYards = (spot >= lo and spot <= hi) and spot or (lo + hi) / 2
+        return estYards
+    end
+    local mid = (lo + top) / 2
+    local inset = min(0.5, (top - lo) / 4)
+    if not estYards then
+        estYards = mid
+    elseif estYards < lo + inset then
+        estYards = lo + inset
+    elseif estYards > top - inset then
+        estYards = top - inset
+    else
+        estYards = estYards + (mid - estYards) * min(1, (dt or 0.03) * 1.2)
+    end
+    return min(estYards, layout.maxY)
 end
 
 local function UpdateHUD(dt)
@@ -496,7 +519,7 @@ local function UpdateHUD(dt)
     local hasTarget = HasEnemyTarget()
     if not cfg.on or not MC:IsMage() or not (hasTarget or unlocked) then
         hud:Hide()
-        dotY = nil
+        dotYards, estYards = nil, nil
         return nil
     end
     if not hud:IsShown() then hud:Show() end
@@ -505,55 +528,46 @@ local function UpdateHUD(dt)
     local lo, hi
     if hasTarget then lo, hi = MC:TargetDistance("target") end
 
-    -- dot target position + readout
-    local dot, wantY, text = hud.dot, nil, nil
+    local dot, want, text = hud.dot, nil, nil
     if lo then
-        local mid = hi and (lo + hi) / 2 or min(lo + 3, layout.maxY)
-        wantY = YardsToY(mid)
+        want = Estimate(lo, hi, dt)
         if hi and hi > lo then text = format("%d-%d yd", lo, hi)
         elseif hi then text = format("%d yd", hi)
         else text = format(">%d yd", lo) end
     elseif unlocked and not hasTarget then
-        wantY, text = YardsToY(layout.far * 0.7), "preview"
+        want, text = layout.far * 0.7, "preview"
     end
 
-    if wantY then
-        dotY = dotY and Lerp(dotY, wantY, min(1, (dt or 0.03) * 12)) or wantY
-        local yards = dotY / cfg.height * layout.maxY
-        local zone = ZoneOf(yards)
-        local c = ZONE_COLORS[zone]
+    if want then
+        dotYards = dotYards and Lerp(dotYards, want, min(1, (dt or 0.03) * 25)) or want
+        local c = ZONE_COLORS[ZoneOf(dotYards)]
         for i = 1, 3 do dotColor[i] = Lerp(dotColor[i], c[i], 0.25) end
-        dot:ClearAllPoints()
-        dot:SetPoint("CENTER", hud, "BOTTOM", 0, dotY)
-        dot.core:SetVertexColor(dotColor[1], dotColor[2], dotColor[3], 1)
-        dot.ring:SetVertexColor(dotColor[1], dotColor[2], dotColor[3], 1)
-        dot.halo:SetVertexColor(dotColor[1], dotColor[2], dotColor[3], 0.22)
+        local angle = AngleOf(dotYards)
+        Place(dot, angle)
+        dot.core:SetVertexColor(Lerp(dotColor[1], 1, 0.55), Lerp(dotColor[2], 1, 0.55), Lerp(dotColor[3], 1, 0.55), 1)
+        dot.ring:SetVertexColor(dotColor[1], dotColor[2], dotColor[3], 0.9)
+        dot.text:ClearAllPoints()
+        local tx, ty = ArcXY(angle, layout.radius + 16)
+        dot.text:SetPoint("LEFT", hud, "CENTER", tx, ty)
         dot.text:SetText(text)
-        dot.text:SetTextColor(Lerp(dotColor[1], 1, 0.4), Lerp(dotColor[2], 1, 0.4), Lerp(dotColor[3], 1, 0.4))
+        dot.text:SetTextColor(Lerp(dotColor[1], 1, 0.5), Lerp(dotColor[2], 1, 0.5), Lerp(dotColor[3], 1, 0.5))
         dot:Show()
+        dot.text:Show()
         if dot.pulse and not dot.pulse:IsPlaying() then dot.pulse:Play() end
-
-        -- light the zone the mob is in, dim the rest
-        for i = 1, 3 do
-            local z, zc = hud.zones[i], ZONE_COLORS[i]
-            if i == zone then Gradient(z, zc[1], zc[2], zc[3], 0.55, 0.95) else Gradient(z, zc[1], zc[2], zc[3], 0.12, 0.3) end
-        end
-        if lo and hi and hi > lo then
-            hud.bracket:ClearAllPoints()
-            hud.bracket:SetPoint("BOTTOMLEFT", hud, "BOTTOMLEFT", -3, YardsToY(lo))
-            hud.bracket:SetPoint("TOPRIGHT", hud, "BOTTOMRIGHT", 3, YardsToY(hi))
-            hud.bracket:SetVertexColor(1, 1, 1, 0.16)
-            hud.bracket:Show()
-        else
-            hud.bracket:Hide()
-        end
     else
         dot:Hide()
-        hud.bracket:Hide()
-        for i = 1, 3 do local zc = ZONE_COLORS[i]; Gradient(hud.zones[i], zc[1], zc[2], zc[3], 0.15, 0.35) end
-        if hasTarget then
-            dot.text:SetText("")
-        end
+        dot.text:Hide()
+    end
+
+    -- pips: lit from the top down to the target, brighter inside the measured bracket
+    for i = 1, hud.pipCount or 0 do
+        local p = hud.pips[i]
+        local c = ZONE_COLORS[p.zone]
+        local a = 0.22
+        if p.zone == 2 then a = 0.4 end -- the 5-10 yd spot always shows a little
+        if dotYards and p.yards <= dotYards then a = 0.95 end
+        if p.zone == 1 and a < 0.9 then a = a * 0.6 end
+        p.tex:SetVertexColor(c[1], c[2], c[3], a)
     end
 
     -- spell icons
@@ -577,7 +591,7 @@ local function UpdateHUD(dt)
 end
 
 ------------------------------------------------------------------------
--- Cone overlay: a faint shape above your character showing how wide Cone of Cold reaches.
+-- Cone overlay: a soft curved band above your character showing how wide Cone of Cold reaches.
 ------------------------------------------------------------------------
 local cone
 
@@ -586,23 +600,13 @@ local function CreateCone()
     cone = CreateFrame("Frame", "MageCoachCone", UIParent)
     cone:SetFrameStrata("BACKGROUND")
     MakeMovable(cone, ConeCfg)
-    cone.fill = cone:CreateTexture(nil, "BACKGROUND")
+    cone.fill = Tex(cone, "BACKGROUND", "coneband")
     cone.fill:SetAllPoints()
-    cone.fill:SetTexture(WHITE)
-    cone.inner = cone:CreateTexture(nil, "BORDER") -- brighter far edge, fading toward you
-    cone.inner:SetTexture(WHITE)
-    cone.inner:SetAllPoints()
-    cone.edges = {}
-    if cone.CreateLine then
-        for i = 1, 4 do
-            local l = cone:CreateLine(nil, "ARTWORK")
-            l:SetTexture(WHITE)
-            l:SetThickness(i == 1 and 2 or 1.2)
-            cone.edges[i] = l
-        end
-    end
+    cone.edge = Tex(cone, "BORDER", "coneedge", "ADD") -- the far edge, brighter
+    cone.edge:SetAllPoints()
     cone.label = cone:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    cone.label:SetPoint("BOTTOM", cone, "TOP", 0, 3)
+    cone.label:SetPoint("BOTTOM", cone, "TOP", 0, 2)
+    cone.label:SetShadowOffset(1, -1)
     cone:Hide()
     return cone
 end
@@ -614,21 +618,6 @@ function MC:LayoutCone()
     cone:SetPoint(c.pos[1], UIParent, c.pos[2], c.pos[3], c.pos[4])
     cone:SetSize(c.width, c.height)
     cone:EnableMouse(MageCoachDB.hudUnlocked and true or false)
-    local inset = c.width * c.taper / 2 -- the near (bottom) edge is narrower: it starts at you
-    for _, t in ipairs({ cone.fill, cone.inner }) do
-        if t.SetVertexOffset then
-            -- vertex 2 = lower left, 4 = lower right
-            pcall(t.SetVertexOffset, t, 2, inset, 0)
-            pcall(t.SetVertexOffset, t, 4, -inset, 0)
-        end
-    end
-    local e = cone.edges
-    if #e == 4 then
-        e[1]:SetStartPoint("TOPLEFT", cone, 0, 0); e[1]:SetEndPoint("TOPRIGHT", cone, 0, 0)          -- far edge
-        e[2]:SetStartPoint("TOPLEFT", cone, 0, 0); e[2]:SetEndPoint("BOTTOMLEFT", cone, inset, 0)
-        e[3]:SetStartPoint("TOPRIGHT", cone, 0, 0); e[3]:SetEndPoint("BOTTOMRIGHT", cone, -inset, 0)
-        e[4]:SetStartPoint("BOTTOMLEFT", cone, inset, 0); e[4]:SetEndPoint("BOTTOMRIGHT", cone, -inset, 0)
-    end
 end
 
 local function UpdateCone(lo, hi)
@@ -644,7 +633,6 @@ local function UpdateCone(lo, hi)
     local yards = 10
     for _, e in ipairs(Cfg().spells) do if e.name == c.spell then yards = SpellYards(e) end end
 
-    local a = c.alpha
     local r, g, b = CONE_COLOR[1], CONE_COLOR[2], CONE_COLOR[3]
     local mult, label = 1, ""
     if OnCooldown(c.spell) then
@@ -654,12 +642,10 @@ local function UpdateCone(lo, hi)
     elseif lo and lo < yards then
         mult = 1.6
     end
-    if unlocked then label = "|cff69ccf0" .. c.spell .. " width - drag me|r" end
-    cone.fill:SetVertexColor(r, g, b, min(0.6, a * mult * 0.6))
-    Gradient(cone.inner, r, g, b, 0, min(0.7, a * mult))
-    for i, l in ipairs(cone.edges) do
-        l:SetVertexColor(r, g, b, min(0.9, (i == 1 and 0.5 or 0.25) * mult))
-    end
+    if unlocked then label = "|cff69ccf0" .. c.spell .. " - drag me|r" end
+    -- alpha 0.1 (the default) gives a soft band; the texture carries its own shape and fade
+    cone.fill:SetVertexColor(r, g, b, min(0.85, c.alpha * 3.5 * mult))
+    cone.edge:SetVertexColor(r, g, b, min(1, 0.4 * mult))
     cone.label:SetText(label)
 end
 
@@ -676,10 +662,9 @@ function MC:BuildRange()
     add("bracket built from your spells' real ranges (talents included) - e.g. 20-28 yd.")
     add(" ")
     local z = ZONE_COLORS
-    add(format("|cff%02x%02x%02xclose|r 0-%d   |cff%02x%02x%02xin range|r %d-%d   |cff%02x%02x%02xout of range|r %d+",
-        z[1][1] * 255, z[1][2] * 255, z[1][3] * 255, layout.close,
-        z[2][1] * 255, z[2][2] * 255, z[2][3] * 255, layout.close, layout.far,
-        z[3][1] * 255, z[3][2] * 255, z[3][3] * 255, layout.far))
+    add(Hex(z[1], "too close") .. format(" 0-%d   ", layout.near) .. Hex(z[2], "close spot") .. format(" %d-%d   ", layout.near, layout.close)
+        .. Hex(z[3], "in range") .. format(" %d-%d   ", layout.close, layout.far) .. Hex(z[4], "out of range") .. format(" %d+", layout.far))
+    add("Closest is at the top of the arc; pips light up from the top down to your target.")
     add(" ")
     add("|cffffd100Spells on the meter|r")
     for _, e in ipairs(cfg.spells) do
@@ -693,14 +678,14 @@ function MC:BuildRange()
     add("|cff808080/mc range add 30 Flamestrike|r  - add or change a spell's reach")
     add("|cff808080/mc range add auto Frostbolt|r  - use the game's range (talents included)")
     add("|cff808080/mc range del Blast Wave|r   |cff808080/mc range reset|r")
-    add("|cff808080/mc range zones 10 36|r  (or zones 10 auto)   |cff808080/mc range max 40|r")
-    add("|cff808080/mc range height 230|r   |cff808080/mc range icon 22|r")
+    add("|cff808080/mc range zones 7 10 36|r  (or zones 7 10 auto)   |cff808080/mc range max 40|r")
+    add("|cff808080/mc range height 230|r (arc size)   |cff808080/mc range icon 16|r   |cff808080/mc range icons on|off|r")
     add(" ")
     add("|cffffd100Cone overlay|r  " .. (c.on and "|cff40ff40on|r" or "|cffff6060off|r") ..
-        format("   |cff808080%s, %dx%d px, taper %.2f, alpha %.2f|r", c.spell, c.width, c.height, c.taper, c.alpha))
-    add("A faint shape above your character showing how wide " .. c.spell .. " hits. It lights up")
+        format("   |cff808080%s, %dx%d px, alpha %.2f|r", c.spell, c.width, c.height, c.alpha))
+    add("A soft curved band above your character showing how wide " .. c.spell .. " hits. It lights up")
     add("when the target is inside its reach and goes grey while it's on cooldown.")
-    add("|cff808080/mc cone width 175|r  |cff808080height 72|r  |cff808080taper 0.4|r (narrower near you)  |cff808080alpha 0.1|r  |cff808080on|off|r")
+    add("|cff808080/mc cone width 175|r  |cff808080height 72|r  |cff808080alpha 0.1|r  |cff808080on|off|r")
     add("|cff808080/mc unlock|r  - drag the meter and the cone to fit your camera, then |cff808080/mc lock|r")
     if self.rangeHidden then
         add(" ")
@@ -723,9 +708,58 @@ local function FindSpell(list, name)
     for i, e in ipairs(list) do if e.name:lower() == name:lower() then return i, e end end
 end
 
+------------------------------------------------------------------------
+-- Watch mode: prints every range check that flips on your target, in order, so you can see where
+-- each interact distance really sits on this client (walk slowly toward or away from a mob).
+------------------------------------------------------------------------
+local INTERACT_NAMES = { "inspect", "trade", "duel", "follow", "pet duel" }
+local watching, watchState, watchGuid = false, {}, nil
+
+local function WatchChecks(unit)
+    local out = {}
+    for _, p in ipairs(probes) do
+        local r = SpellInRange(p.name, unit)
+        if not IsSecret(r) and r ~= nil then out[p.name .. " (" .. floor(p.yards + 0.5) .. ")"] = r and true or false end
+    end
+    if type(CheckInteractDistance) == "function" then
+        for i, n in ipairs(INTERACT_NAMES) do
+            local ok, r = pcall(CheckInteractDistance, unit, i)
+            if ok and not IsSecret(r) then out[n] = r and true or false end
+        end
+    end
+    if not InCombat() then
+        for _, it in ipairs(PROBE_ITEMS) do
+            local r = ItemInRange(it[1], unit)
+            if r ~= nil then out["item " .. floor(ItemYards(it) + 0.5)] = r end
+        end
+    end
+    return out
+end
+
+local function WatchTick()
+    if not watching or not UnitExists("target") then return end
+    local guid = UnitGUID and UnitGUID("target")
+    if guid ~= watchGuid then watchGuid = guid; wipe(watchState) end
+    local now, ins, outs = WatchChecks("target"), {}, {}
+    for k, v in pairs(now) do
+        if watchState[k] ~= nil and watchState[k] ~= v then tinsert(v and ins or outs, k) end
+        watchState[k] = v
+    end
+    sort(ins); sort(outs)
+    if #ins > 0 then MC.Print("|cff40ff40in:|r " .. table.concat(ins, ", ")) end
+    if #outs > 0 then MC.Print("|cffff6060out:|r " .. table.concat(outs, ", ")) end
+end
+
 function MC:RangeCommand(cmd, rest)
     local cfg, c = Cfg(), ConeCfg()
     local P = MC.Print
+    if cmd == "range" and rest:lower() == "watch" then
+        watching = not watching
+        wipe(watchState); watchGuid = nil
+        P(watching and "Range watch on: target a mob out of combat and walk slowly toward it. Every check that flips is printed in order. /mc range watch again to stop."
+            or "Range watch off.")
+        return
+    end
     if cmd == "unlock" or cmd == "lock" then
         MageCoachDB.hudUnlocked = (cmd == "unlock")
         P(MageCoachDB.hudUnlocked and "Unlocked: drag the distance meter and the cone overlay, then /mc lock."
@@ -750,8 +784,8 @@ function MC:RangeCommand(cmd, rest)
         elseif key == "taper" and n then c.taper = min(0.9, max(0, n))
         elseif key == "alpha" and n then c.alpha = min(0.5, max(0.02, n))
         elseif key == "reset" then MageCoachDB.cone = nil; c = ConeCfg()
-        else P("Usage: /mc cone on|off | width <px> | height <px> | taper <0-0.9> | alpha <0.02-0.5> | reset") return end
-        P(format("Cone overlay %s, %dx%d, taper %.2f, alpha %.2f", c.on and "on" or "off", c.width, c.height, c.taper, c.alpha))
+        else P("Usage: /mc cone on|off | width <px> | height <px> | alpha <0.02-0.5> | reset") return end
+        P(format("Cone overlay %s, %dx%d, alpha %.2f", c.on and "on" or "off", c.width, c.height, c.alpha))
         Relayout()
         return
     end
@@ -783,25 +817,35 @@ function MC:RangeCommand(cmd, rest)
         else P("Not on the meter: " .. args) end
     elseif sub == "reset" then
         cfg.spells = CopyDefaults()
-        cfg.close, cfg.far, cfg.max = nil, nil, nil
+        cfg.near, cfg.close, cfg.far, cfg.max = nil, nil, nil, nil
         P("Range spells back to defaults.")
     elseif sub == "list" then
         for _, e in ipairs(cfg.spells) do P(format("  %s: %g yd%s", e.name, SpellYards(e), e.yards and "" or " (game range)")) end
         return
     elseif sub == "zones" then
-        local a, b = args:match("^(%S+)%s*(%S*)$")
-        cfg.close = tonumber(a) or cfg.close
-        if b and b:lower() == "auto" then cfg.far = nil elseif tonumber(b) then cfg.far = tonumber(b) end
-        P(format("Zones: close up to %d, in range up to %s", cfg.close or 10, cfg.far and tostring(cfg.far) or "your longest spell"))
+        -- zones <near> <close> <far|auto>, or the older zones <close> <far|auto>
+        local w = {}
+        for t in args:gmatch("%S+") do tinsert(w, t) end
+        local a, b, c3
+        if #w >= 3 then a, b, c3 = w[1], w[2], w[3] else b, c3 = w[1], w[2] end
+        if tonumber(a) then cfg.near = tonumber(a) end
+        if tonumber(b) then cfg.close = tonumber(b) end
+        if c3 and c3:lower() == "auto" then cfg.far = nil elseif tonumber(c3) then cfg.far = tonumber(c3) end
+        P(format("Zones: close spot %d-%d yd, in range up to %s", cfg.near or 5, cfg.close or 10,
+            cfg.far and (cfg.far .. " yd") or "your longest spell"))
+    elseif sub == "icons" then
+        local v = args:lower()
+        if v == "on" or v == "off" then cfg.icons = (v == "on") else cfg.icons = (cfg.icons == false) end
+        P("Spell icons on the meter " .. (cfg.icons ~= false and "on" or "off"))
     elseif sub == "max" then
         cfg.max = (args:lower() == "auto") and nil or tonumber(args)
         P("Meter top: " .. (cfg.max and (cfg.max .. " yd") or "auto"))
     elseif sub == "height" and tonumber(args) then
-        cfg.height = max(80, tonumber(args))
+        cfg.height = min(600, max(80, tonumber(args)))
     elseif sub == "icon" and tonumber(args) then
         cfg.icon = min(48, max(12, tonumber(args)))
     else
-        P("Usage: /mc range add|del|reset|list|zones|max|height|icon|on|off  (see the Range page: /mc range)")
+        P("Usage: /mc range add|del|reset|list|zones|max|height|icon|icons|watch|on|off  (see the Range page: /mc range)")
         return
     end
     Relayout()
@@ -811,13 +855,37 @@ function MC:RangeDebug()
     local P = MC.Print
     P("range: C_Spell.IsSpellInRange " .. ((C_Spell and C_Spell.IsSpellInRange) and "|cff40ff40yes|r" or "|cffff6060no|r")
         .. "  CheckInteractDistance " .. (type(CheckInteractDistance) == "function" and "|cff40ff40yes|r" or "|cffff6060no|r")
-        .. "  SetVertexOffset " .. ((cone and cone.fill.SetVertexOffset) and "|cff40ff40yes|r" or "|cff808080no|r"))
+        .. "  SetRotation " .. ((hud and hud.dot.core.SetRotation) and "|cff40ff40yes|r" or "|cff808080no|r"))
     local names = {}
     for _, p in ipairs(probes) do tinsert(names, p.name .. " " .. p.yards) end
     P("  range checks: " .. (#names > 0 and table.concat(names, ", ") or "none (no ranged spells known?)"))
+    local fn = (C_Item and C_Item.IsItemInRange) or IsItemInRange
+    if type(fn) ~= "function" then
+        P("  item checks: |cffff6060no IsItemInRange|r")
+    elseif InCombat() then
+        P("  item checks: |cffffff00skipped in combat|r (the client blocks them on enemies)")
+    elseif UnitExists("target") then
+        local parts = {}
+        for _, it in ipairs(PROBE_ITEMS) do
+            local r = ItemInRange(it[1], "target")
+            local y = it.game and floor(it.game + 0.5) or it[2]
+            tinsert(parts, y .. (it.game and "" or "*") .. (r == true and "|cff40ff40+|r" or r == false and "|cffff6060-|r" or "|cff808080?|r"))
+        end
+        P("  item checks (+ in, - out, ? no answer, * range not confirmed by the game): " .. table.concat(parts, " "))
+    else
+        P("  item checks: target an enemy to test them")
+    end
     if UnitExists("target") then
         local lo, hi = MC:TargetDistance("target")
         P("  target: " .. (lo and (hi and format("%d-%d yd", lo, hi) or format(">%d yd", lo)) or "can't measure"))
+    end
+    if type(CheckInteractDistance) == "function" and UnitExists("target") then
+        local parts = {}
+        for i, n in ipairs(INTERACT_NAMES) do
+            local ok, r = pcall(CheckInteractDistance, "target", i)
+            tinsert(parts, n .. (not ok and "|cff808080?|r" or r and "|cff40ff40+|r" or "|cffff6060-|r"))
+        end
+        P("  interact (" .. #INTERACT_NAMES .. "): " .. table.concat(parts, " "))
     end
     if GetTime() - lastHidden < 30 then P("  |cffffff00some range results were hidden by the client in the last 30 s|r") end
 end
@@ -829,6 +897,7 @@ function MC:InitRange()
     Cfg(); ConeCfg()
     if not self:IsMage() then return end
     BuildProbes()
+    RequestItems()
     CreateHUD()
     CreateCone()
     self:LayoutHUD()
@@ -843,6 +912,7 @@ function MC:InitRange()
         if not ok then MC.rangeError = lo; lo, hi = nil, nil end
         MC.rangeHidden = (GetTime() - lastHidden) < 5
         pcall(UpdateCone, lo, hi)
+        pcall(WatchTick)
         elapsed = 0
     end)
 
@@ -853,7 +923,7 @@ function MC:InitRange()
     ev:RegisterEvent("PLAYER_TARGET_CHANGED")
     local pending
     ev:SetScript("OnEvent", function(_, event)
-        if event == "PLAYER_TARGET_CHANGED" then dotY = nil return end
+        if event == "PLAYER_TARGET_CHANGED" then dotYards, estYards = nil, nil return end
         -- spell ranges change with talents and new ranks; these events come in bursts
         if pending then return end
         pending = true
