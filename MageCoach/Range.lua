@@ -145,7 +145,14 @@ local function SpellInRange(name, unit)
     end
 end
 
-local function OnCooldown(name)
+-- Cooldown progress for the cone band: returns 0..1 (1 = ready). The global cooldown doesn't count.
+-- If the client hides the cooldown numbers (secret values in combat), it falls back to the moment you
+-- cast the spell plus the last cooldown length it could read (10 s until then).
+local castAt, knownCD = nil, 10
+-- The band finishes this many seconds early (10 s cooldown -> full at 9.7 s): it felt a touch late
+-- in-game, partly because the shown fill eases toward the real value.
+local CD_LEAD = 0.3
+local function CooldownProgress(name)
     local start, duration
     if C_Spell and C_Spell.GetSpellCooldown then
         local ok, info = pcall(C_Spell.GetSpellCooldown, name)
@@ -154,8 +161,18 @@ local function OnCooldown(name)
         local ok, s, d = pcall(GetSpellCooldown, name)
         if ok then start, duration = s, d end
     end
-    if IsSecret(start) or IsSecret(duration) then return false end
-    return (duration and duration > 1.6 and start and start > 0) and true or false
+    local now = GetTime()
+    if not IsSecret(start) and not IsSecret(duration) and type(start) == "number" and type(duration) == "number" then
+        if duration > 1.6 and start > 0 then
+            knownCD = duration
+            return min(1, max(0, (now - start) / max(0.5, duration - CD_LEAD)))
+        end
+        if start == 0 or duration == 0 then castAt = nil end
+        return 1
+    end
+    local span = max(0.5, knownCD - CD_LEAD)
+    if castAt and now - castAt < span then return (now - castAt) / span end
+    return 1
 end
 
 local function SpellYards(entry)
@@ -634,10 +651,14 @@ local function CreateCone()
     cone = CreateFrame("Frame", "MageCoachCone", UIParent)
     cone:SetFrameStrata("BACKGROUND")
     MakeMovable(cone, ConeCfg)
-    cone.fill = Tex(cone, "BACKGROUND", "coneband")
-    cone.fill:SetAllPoints()
-    cone.edge = Tex(cone, "BORDER", "coneedge", "ADD") -- the far edge, brighter
-    cone.edge:SetAllPoints()
+    -- the empty track, then the fill and far edge, both cropped from the left as the cooldown runs
+    cone.track = Tex(cone, "BACKGROUND", "coneband")
+    cone.track:SetAllPoints()
+    cone.fill = Tex(cone, "BORDER", "coneband")
+    cone.fill:SetPoint("TOPLEFT"); cone.fill:SetPoint("BOTTOMLEFT")
+    cone.edge = Tex(cone, "ARTWORK", "coneedge", "ADD") -- the far edge, brighter
+    cone.edge:SetPoint("TOPLEFT"); cone.edge:SetPoint("BOTTOMLEFT")
+    cone.shown, cone.flash, cone.wasReady = 0, 0, true
     cone.label = cone:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
     cone.label:SetPoint("BOTTOM", cone, "TOP", 0, 2)
     cone.label:SetShadowOffset(1, -1)
@@ -654,7 +675,15 @@ function MC:LayoutCone()
     cone:EnableMouse(MageCoachDB.hudUnlocked and true or false)
 end
 
-local function UpdateCone(lo, hi)
+local function Crop(tex, f, width)
+    if f <= 0.005 then tex:Hide() return end
+    tex:Show()
+    tex:SetWidth(max(1, width * f))
+    tex:SetTexCoord(0, f, 0, 1)
+end
+
+local function UpdateCone(lo, hi, dt)
+    dt = dt or 0.03
     local c = ConeCfg()
     local unlocked = MageCoachDB.hudUnlocked
     local known = MC:Known(c.spell)
@@ -668,18 +697,39 @@ local function UpdateCone(lo, hi)
     for _, e in ipairs(Cfg().spells) do if e.name == c.spell then yards = SpellYards(e) end end
 
     local r, g, b = CONE_COLOR[1], CONE_COLOR[2], CONE_COLOR[3]
-    local mult, label = 1, ""
-    if OnCooldown(c.spell) then
-        r, g, b, mult = 0.6, 0.6, 0.6, 0.6
+    local progress = known and CooldownProgress(c.spell) or 1
+    local ready = progress >= 1
+    local mult, label = 1.8, ""
+    if not ready then
+        mult = 0.9 -- charging: a dimmer fill that grows from the left
     elseif lo and hi and hi <= yards + 0.5 then
-        mult, label = 2.4, "|cff8cd9ffin cone range|r" -- the mob is within reach: light it up
+        mult, label = 2.6, "|cff8cd9ffin cone range|r" -- the mob is within reach: light it up
     elseif lo and lo < yards then
-        mult = 1.6
+        mult = 2.2
     end
     if unlocked then label = "|cff69ccf0" .. c.spell .. " - drag me|r" end
+
+    -- ready again: a short bright pop that fades out
+    if ready and not cone.wasReady then cone.flash = 1 end
+    cone.wasReady = ready
+    cone.flash = max(0, cone.flash - dt * 2.5)
+    -- ease the shown fill toward the real progress (snaps to empty when you cast)
+    if progress < cone.shown - 0.2 then cone.shown = progress
+    else cone.shown = cone.shown + (progress - cone.shown) * min(1, dt * 10) end
+
+    local width = c.width
+    Crop(cone.fill, cone.shown, width)
+    Crop(cone.edge, cone.shown, width)
     -- alpha 0.1 (the default) gives a soft band; the texture carries its own shape and fade
-    cone.fill:SetVertexColor(r, g, b, min(0.85, c.alpha * 3.5 * mult))
-    cone.edge:SetVertexColor(r, g, b, min(1, 0.4 * mult))
+    local fa = min(0.9, c.alpha * 3.5 * mult + 0.35 * cone.flash)
+    if ready then
+        cone.fill:SetVertexColor(r, g, b, fa)
+        cone.edge:SetVertexColor(r, g, b, min(1, 0.4 * mult + 0.6 * cone.flash))
+    else
+        cone.fill:SetVertexColor(Lerp(0.6, r, 0.6), Lerp(0.6, g, 0.6), Lerp(0.6, b, 0.6), fa)
+        cone.edge:SetVertexColor(r, g, b, 0.35)
+    end
+    cone.track:SetVertexColor(0.6, 0.6, 0.6, ready and 0 or 0.14)
     cone.label:SetText(label)
 end
 
@@ -949,7 +999,7 @@ function MC:InitRange()
         local ok, lo, hi = pcall(UpdateHUD, elapsed)
         if not ok then MC.rangeError = lo; lo, hi = nil, nil end
         MC.rangeHidden = (GetTime() - lastHidden) < 5
-        pcall(UpdateCone, lo, hi)
+        pcall(UpdateCone, lo, hi, elapsed)
         pcall(WatchTick)
         elapsed = 0
     end)
@@ -959,8 +1009,17 @@ function MC:InitRange()
     ev:RegisterEvent("PLAYER_LEVEL_UP")
     ev:RegisterEvent("CHARACTER_POINTS_CHANGED")
     ev:RegisterEvent("PLAYER_TARGET_CHANGED")
+    ev:RegisterUnitEvent("UNIT_SPELLCAST_SUCCEEDED", "player")
     local pending
-    ev:SetScript("OnEvent", function(_, event)
+    ev:SetScript("OnEvent", function(_, event, unit, _, spellID)
+        if event == "UNIT_SPELLCAST_SUCCEEDED" then
+            -- backup for the cone fill when the client hides cooldown numbers
+            if spellID and not IsSecret(spellID) then
+                local info = SpellInfo(spellID)
+                if info and info.name == ConeCfg().spell then castAt = GetTime() end
+            end
+            return
+        end
         if event == "PLAYER_TARGET_CHANGED" then dotYards, estYards = nil, nil return end
         -- spell ranges change with talents and new ranks; these events come in bursts
         if pending then return end
