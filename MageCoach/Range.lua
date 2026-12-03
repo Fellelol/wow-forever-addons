@@ -66,6 +66,9 @@ local ZONE_COLORS = {
     { 0.42, 0.48, 0.60 }, -- out of range
 }
 local CONE_COLOR = { 0.45, 0.85, 0.75 }
+local NOVA_COLOR = { 0.62, 0.86, 1.00 }   -- Frost Nova cooldown line
+local FROZEN_COLOR = { 0.75, 0.95, 1.00 } -- target frozen (Nova / Frostbite)
+local CHILL_COLOR = { 0.40, 0.62, 1.00 }  -- target chilled (Frostbolt / Cone of Cold)
 
 local function CopyDefaults()
     local t = {}
@@ -145,14 +148,165 @@ local function SpellInRange(name, unit)
     end
 end
 
--- Cooldown progress for the cone band: returns 0..1 (1 = ready). The global cooldown doesn't count.
--- If the client hides the cooldown numbers (secret values in combat), it falls back to the moment you
--- cast the spell plus the last cooldown length it could read (10 s until then).
-local castAt, knownCD = nil, 10
+-- Cooldown progress for the cone band and the Nova line: returns 0..1 (1 = ready). The global cooldown
+-- doesn't count. If the client hides the cooldown numbers (secret values in combat), it falls back to
+-- the moment you cast the spell plus the last cooldown length it could read.
+local cdState = {
+    ["Cone of Cold"] = { knownCD = 10 },
+    ["Frost Nova"] = { knownCD = 25 },
+}
+local function CdState(name)
+    local st = cdState[name]
+    if not st then st = { knownCD = 10 }; cdState[name] = st end
+    return st
+end
 -- The band finishes this many seconds early (10 s cooldown -> full at 9.7 s): it felt a touch late
 -- in-game, partly because the shown fill eases toward the real value.
 local CD_LEAD = 0.3
+
+------------------------------------------------------------------------
+-- Your roots and slows on the target (Frost Nova / Frostbite freeze it; Frostbolt / Cone of Cold chill it)
+------------------------------------------------------------------------
+local ROOTS = { ["Frost Nova"] = true, ["Frostbite"] = true }
+local CHILLS = { ["Frostbolt"] = true, ["Cone of Cold"] = true, ["Chilled"] = true, ["Blizzard"] = true,
+    ["Frostfire Bolt"] = true }
+local debuffHidden = 0 -- last time the client hid aura details
+
+-- WoW Forever won't let addons read a mob's debuffs in combat ("Auras cannot be accessed when secret"),
+-- so roots and slows are also timed from your own casts:
+--   Frost Nova: 8 s root if the target was within 10 yd. Ends early if the mob's distance step changes
+--     while you stand still (it broke free and walked).
+--   Cone of Cold: 8 s chill if the target was within cone range.
+--   Frostbolt: chill by rank, starting as the bolt lands (resists can't be seen).
+-- Frostbite procs can't be seen this way.
+local FROSTBOLT_SLOW = { [116] = 5, [205] = 6, [837] = 6, [7322] = 7, [8406] = 7, [8407] = 8, [8408] = 8,
+    [10179] = 9, [10180] = 9, [10181] = 9, [25304] = 9 }
+local NOVA_ROOT, CONE_CHILL, FROSTBITE_ROOT = 8, 8, 5
+
+-- The game makes Ice Lance glow while your target is frozen (Frost Nova, Frostbite) - readable in
+-- combat (the trick MageProcs uses). When available it decides "frozen", including early breaks and
+-- Frostbite procs. Fingers of Frost (a later talent) also lights it, which then reads as frozen too.
+local glowSeen = false -- only trust "not glowing" once the game has shown the frozen glow at all
+local function FrozenGlow()
+    local IsOverlayed = (C_SpellActivationOverlay and C_SpellActivationOverlay.IsSpellOverlayed) or IsSpellOverlayed
+    if type(IsOverlayed) ~= "function" or not MC:Known("Ice Lance") then return nil end
+    local info = SpellInfo("Ice Lance")
+    local id = info and info.spellID
+    if not id or IsSecret(id) then return nil end
+    local ok, v = pcall(IsOverlayed, id)
+    if not ok or IsSecret(v) then return nil end
+    if v then glowSeen = true end
+    if not v and not glowSeen then return nil end
+    return v and true or false
+end
+local curLo, curHi -- the target's distance bracket, kept up to date by the meter
+local frostKind, frostLeft, frostTotal -- your root/slow on the target, for the line above the cone
+local timers = {}   -- [target key] = { root = {...}, chill = {...} }
+
+local function TargetKey()
+    local ok, g = pcall(UnitGUID, "target")
+    if ok and g and not IsSecret(g) then return g end
+    return "target" -- wiped on target change
+end
+
+local function PlayerMoving()
+    local ok, speed = pcall(GetUnitSpeed, "player")
+    return ok and not IsSecret(speed) and type(speed) == "number" and speed > 0
+end
+
+local function OnFrostCast(spellID, name)
+    if not UnitExists("target") then return end
+    local now, key = GetTime(), TargetKey()
+    for k, v in pairs(timers) do -- forget finished timers on other mobs
+        local rootDone = not v.root or now >= v.root.start + v.root.dur
+        local chillDone = not v.chill or now >= v.chill.start + v.chill.dur
+        if k ~= key and rootDone and chillDone then timers[k] = nil end
+    end
+    local t = timers[key] or {}
+    timers[key] = t
+    if name == "Frost Nova" then
+        -- in combat the steps jump from 8 to 20 yd, so "could be within 10 yd" is enough here;
+        -- the Ice Lance glow (when this client shows it) clears a wrong guess within half a second
+        if curLo and curLo < 10 then
+            t.root = { start = now, dur = NOVA_ROOT, lo = curLo, hi = curHi, since = nil }
+        end
+    elseif name == "Cone of Cold" then
+        if curHi and curHi <= 10.5 then t.chill = { start = now, dur = CONE_CHILL } end
+    elseif name == "Frostbolt" then
+        local travel = curLo and min(1, (curLo + (curHi or curLo)) / 2 / 28) or 0.5 -- the bolt flies ~28 yd/s
+        t.chill = { start = now + travel, dur = FROSTBOLT_SLOW[spellID] or 7 }
+    end
+end
+
+-- Timed roots/slows for the current target: kind, seconds left, duration.
+local function TimedFrost(lo, hi)
+    local key = TargetKey()
+    local t = timers[key]
+    if not t then
+        if FrozenGlow() ~= true then return end
+        t = {}
+        timers[key] = t
+    end
+    local now = GetTime()
+    local r = t.root
+    local glow = FrozenGlow()
+    if glow == true and not r then -- frozen without a Nova of yours: a Frostbite proc
+        r = { start = now, dur = FROSTBITE_ROOT, lo = lo, hi = hi }
+        t.root = r
+    end
+    if r then
+        if now >= r.start + r.dur then t.root, r = nil, nil
+        elseif glow ~= nil then
+            if glow == false and now - r.start > 0.4 then t.root, r = nil, nil end -- thawed or broke
+        elseif PlayerMoving() then
+            r.lo, r.hi, r.since = lo, hi, nil -- you moved: the new step is the new normal
+        elseif lo and (lo ~= r.lo or hi ~= r.hi) then
+            r.since = r.since or now
+            if now - r.since > 0.3 then t.root, r = nil, nil end -- the mob walked: the root broke
+        else
+            r.since = nil
+        end
+    end
+    if r then return "root", r.start + r.dur - now, r.dur end
+    local c = t.chill
+    if c then
+        if now >= c.start + c.dur then t.chill = nil
+        elseif now >= c.start then return "chill", c.start + c.dur - now, c.dur end
+    end
+end
+
+-- Returns kind ("root" / "chill" / nil), seconds left, full duration. Roots win over chills.
+local function TargetFrost(unit)
+    local best, bestLeft, bestDur
+    local now = GetTime()
+    local function consider(name, duration, expires)
+        if IsSecret(name) or IsSecret(duration) or IsSecret(expires) then debuffHidden = now return end
+        local kind = ROOTS[name] and "root" or CHILLS[name] and "chill"
+        if not kind then return end
+        local left = (type(expires) == "number" and expires > 0) and max(0, expires - now) or nil
+        if not best or (kind == "root" and best == "chill") or (kind == best and (left or 99) > (bestLeft or 99)) then
+            best, bestLeft, bestDur = kind, left, duration
+        end
+    end
+    if C_UnitAuras and C_UnitAuras.GetAuraDataByIndex then
+        for i = 1, 40 do
+            local ok, a = pcall(C_UnitAuras.GetAuraDataByIndex, unit, i, "HARMFUL|PLAYER")
+            if not ok then debuffHidden = now break end
+            if type(a) ~= "table" then break end
+            consider(a.name, a.duration, a.expirationTime)
+        end
+    elseif type(UnitDebuff) == "function" then
+        for i = 1, 40 do
+            local ok, name, _, _, _, duration, expires = pcall(UnitDebuff, unit, i, "PLAYER")
+            if not ok or not name then break end
+            consider(name, duration, expires)
+        end
+    end
+    if best then return best, bestLeft, bestDur end
+    return TimedFrost(curLo, curHi)
+end
 local function CooldownProgress(name)
+    local st = CdState(name)
     local start, duration
     if C_Spell and C_Spell.GetSpellCooldown then
         local ok, info = pcall(C_Spell.GetSpellCooldown, name)
@@ -164,14 +318,14 @@ local function CooldownProgress(name)
     local now = GetTime()
     if not IsSecret(start) and not IsSecret(duration) and type(start) == "number" and type(duration) == "number" then
         if duration > 1.6 and start > 0 then
-            knownCD = duration
+            st.knownCD = duration
             return min(1, max(0, (now - start) / max(0.5, duration - CD_LEAD)))
         end
-        if start == 0 or duration == 0 then castAt = nil end
+        if start == 0 or duration == 0 then st.castAt = nil end
         return 1
     end
-    local span = max(0.5, knownCD - CD_LEAD)
-    if castAt and now - castAt < span then return (now - castAt) / span end
+    local span = max(0.5, st.knownCD - CD_LEAD)
+    if st.castAt and now - st.castAt < span then return (now - st.castAt) / span end
     return 1
 end
 
@@ -387,6 +541,24 @@ local function CreatePip(i)
     return p
 end
 
+-- Media\arcline.tga: a smooth 50-degree arc line (128x512). Its geometry, in texture pixels:
+local ARC_W, ARC_H, ARC_R, ARC_CX, ARC_CY = 128, 512, 302.854, -187.871, 256
+
+-- Show the part of the arc line between angles aLo and aHi (radians, bottom to top) at radius r,
+-- concentric with the distance arc. Thickness scales with r (about 3.5 px on the default meter).
+local function ArcPart(tex, r, aLo, aHi)
+    aLo, aHi = max(aLo, -SPAN), min(aHi, SPAN)
+    local yTop = (aHi >= SPAN - 0.001) and 0 or (ARC_CY - ARC_R * math.sin(aHi))
+    local yBot = (aLo <= -SPAN + 0.001) and ARC_H or (ARC_CY - ARC_R * math.sin(aLo))
+    if yBot - yTop < 1 then tex:Hide() return end
+    local k = r / ARC_R
+    tex:SetTexCoord(0, 1, yTop / ARC_H, yBot / ARC_H)
+    tex:SetSize(ARC_W * k, (yBot - yTop) * k)
+    tex:ClearAllPoints()
+    tex:SetPoint("TOPLEFT", hud, "CENTER", -layout.radius - ARC_CX * k, (ARC_CY - yTop) * k)
+    tex:Show()
+end
+
 local function CreateHUD()
     if hud then return hud end
     hud = CreateFrame("Frame", "MageCoachRangeHUD", UIParent)
@@ -424,6 +596,9 @@ local function CreateHUD()
     dot.text = hud:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
     dot.text:SetShadowOffset(1, -1)
     hud.dot = dot
+
+    hud.novaTrack = Tex(hud, "ARTWORK", "arcline", nil, 1)
+    hud.novaFill = Tex(hud, "ARTWORK", "arcline", nil, 2)
 
     hud.hint = hud:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
     hud.hint:SetText("|cff69ccf0drag me|r, then /mc lock")
@@ -477,6 +652,10 @@ function MC:LayoutHUD()
         p.tex:Show()
     end
     hud.pipCount = n
+
+    -- Frost Nova cooldown: a thin line on the inner side of the arc, filling from the bottom up
+    hud.novaR = layout.radius - radial / 2 - 6
+    hud.novaShown, hud.novaFlash, hud.novaReady = 1, 0, true
 
     -- zone limits: small numbers just outside the arc
     local bounds = { layout.near, layout.close, layout.far }
@@ -571,6 +750,7 @@ local function UpdateHUD(dt)
     if not cfg.on or not MC:IsMage() or not (hasTarget or unlocked) then
         hud:Hide()
         dotYards, estYards = nil, nil
+        frostKind = nil
         return nil
     end
     if not hud:IsShown() then hud:Show() end
@@ -578,6 +758,7 @@ local function UpdateHUD(dt)
 
     local lo, hi
     if hasTarget then lo, hi = MC:TargetDistance("target") end
+    curLo, curHi = lo, hi
 
     local dot, want, text = hud.dot, nil, nil
     if lo then
@@ -589,9 +770,17 @@ local function UpdateHUD(dt)
         want, text = layout.far * 0.7, "preview"
     end
 
+    -- your root / slow on the target
+    local frost, left, total
+    if hasTarget then frost, left, total = TargetFrost("target") end
+    local frozen = frost == "root"
+    frostKind, frostLeft, frostTotal = frost, left, total -- the cone draws the timer
+    if frozen and text then text = text .. "  |cffbfeeffFROZEN|r" end
+
     if want then
         dotYards = dotYards and Lerp(dotYards, want, min(1, (dt or 0.03) * 25)) or want
         local c = ZONE_COLORS[ZoneOf(dotYards)]
+        if frozen then c = FROZEN_COLOR end
         for i = 1, 3 do dotColor[i] = Lerp(dotColor[i], c[i], 0.25) end
         local angle = AngleOf(dotYards)
         Place(dot, angle)
@@ -605,9 +794,38 @@ local function UpdateHUD(dt)
         dot:Show()
         dot.text:Show()
         if dot.pulse and not dot.pulse:IsPlaying() then dot.pulse:Play() end
+
     else
         dot:Hide()
         dot.text:Hide()
+    end
+
+    -- Frost Nova cooldown line
+    if MC:Known("Frost Nova") or unlocked then
+        local progress = CooldownProgress("Frost Nova")
+        local ready = progress >= 1
+        if ready and not hud.novaReady then hud.novaFlash = 1 end
+        hud.novaReady = ready
+        hud.novaFlash = max(0, hud.novaFlash - (dt or 0.03) * 2.5)
+        if progress < hud.novaShown - 0.2 then hud.novaShown = progress
+        else hud.novaShown = hud.novaShown + (progress - hud.novaShown) * min(1, (dt or 0.03) * 10) end
+        local c = NOVA_COLOR
+        if ready then
+            hud.novaTrack:Hide()
+            ArcPart(hud.novaFill, hud.novaR, -SPAN, SPAN)
+            hud.novaFill:SetVertexColor(c[1], c[2], c[3], min(1, 0.7 + 0.3 * hud.novaFlash))
+        else
+            ArcPart(hud.novaTrack, hud.novaR, -SPAN, SPAN)
+            hud.novaTrack:SetVertexColor(c[1], c[2], c[3], 0.12)
+            if hud.novaShown > 0.01 then
+                ArcPart(hud.novaFill, hud.novaR, -SPAN, -SPAN + 2 * SPAN * hud.novaShown)
+                hud.novaFill:SetVertexColor(c[1], c[2], c[3], 0.55)
+            else
+                hud.novaFill:Hide()
+            end
+        end
+    else
+        hud.novaTrack:Hide(); hud.novaFill:Hide()
     end
 
     -- pips: lit from the top down to the target, brighter inside the measured bracket
@@ -659,6 +877,14 @@ local function CreateCone()
     cone.edge = Tex(cone, "ARTWORK", "coneedge", "ADD") -- the far edge, brighter
     cone.edge:SetPoint("TOPLEFT"); cone.edge:SetPoint("BOTTOMLEFT")
     cone.shown, cone.flash, cone.wasReady = 0, 0, true
+    -- root / slow timer: a curved line just above the band (Media\coneline.tga is the band's
+    -- canvas moved up 32 px), full when it lands and draining right to left as it wears off
+    cone.timer = CreateFrame("Frame", nil, cone)
+    cone.timer:SetPoint("TOPLEFT", cone, "TOPLEFT", 0, 0)
+    cone.timer.track = Tex(cone.timer, "ARTWORK", "coneline", nil, 1)
+    cone.timer.track:SetAllPoints()
+    cone.timer.fill = Tex(cone.timer, "ARTWORK", "coneline", nil, 2)
+    cone.timer.fill:SetPoint("TOPLEFT"); cone.timer.fill:SetPoint("BOTTOMLEFT")
     cone.label = cone:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
     cone.label:SetPoint("BOTTOM", cone, "TOP", 0, 2)
     cone.label:SetShadowOffset(1, -1)
@@ -672,6 +898,12 @@ function MC:LayoutCone()
     cone:ClearAllPoints()
     cone:SetPoint(c.pos[1], UIParent, c.pos[2], c.pos[3], c.pos[4])
     cone:SetSize(c.width, c.height)
+    local up = 32 * c.height / 128 -- the line's canvas sits 32 texture pixels above the band's
+    cone.timer:ClearAllPoints()
+    cone.timer:SetPoint("BOTTOMLEFT", cone, "BOTTOMLEFT", 0, up)
+    cone.timer:SetSize(c.width, c.height)
+    cone.label:ClearAllPoints()
+    cone.label:SetPoint("BOTTOM", cone, "TOP", 0, up * 0.75 + 4)
     cone:EnableMouse(MageCoachDB.hudUnlocked and true or false)
 end
 
@@ -731,6 +963,16 @@ local function UpdateCone(lo, hi, dt)
     end
     cone.track:SetVertexColor(0.6, 0.6, 0.6, ready and 0 or 0.14)
     cone.label:SetText(label)
+
+    if frostKind and frostLeft and frostTotal and frostTotal > 0 then
+        local col = frostKind == "root" and FROZEN_COLOR or CHILL_COLOR
+        cone.timer.track:SetVertexColor(col[1], col[2], col[3], 0.15)
+        Crop(cone.timer.fill, min(1, frostLeft / frostTotal), c.width)
+        cone.timer.fill:SetVertexColor(col[1], col[2], col[3], 0.95)
+        cone.timer:Show()
+    else
+        cone.timer:Hide()
+    end
 end
 
 ------------------------------------------------------------------------
@@ -975,6 +1217,43 @@ function MC:RangeDebug()
         end
         P("  interact (" .. #INTERACT_NAMES .. "): " .. table.concat(parts, " "))
     end
+    if UnitExists("target") then
+        local kind, left = TargetFrost("target")
+        P("  your frost on target: " .. (kind and format("%s, %s left", kind, left and format("%.1f s", left) or "?")
+            or "none") .. ((GetTime() - debuffHidden < 2) and "  |cffffff00(aura details hidden by the client)|r" or ""))
+        -- raw view of the target's debuffs, to see what this client hands addons
+        local function show(v) if IsSecret(v) then return "|cffffff00secret|r" end return tostring(v) end
+        local fn = (C_SpellActivationOverlay and C_SpellActivationOverlay.IsSpellOverlayed) or IsSpellOverlayed
+        local info = SpellInfo("Ice Lance")
+        local id = info and info.spellID
+        local raw = "-"
+        if type(fn) == "function" and id then
+            local ok, v = pcall(fn, id)
+            raw = not ok and ("error " .. tostring(v)) or IsSecret(v) and "secret" or tostring(v)
+        end
+        P(format("  Ice Lance frozen glow: api %s, Ice Lance id %s, glowing now: %s, seen this session: %s",
+            type(fn) == "function" and "yes" or "no", tostring(id), raw, tostring(glowSeen)))
+        P("  C_UnitAuras.GetAuraDataByIndex " .. ((C_UnitAuras and C_UnitAuras.GetAuraDataByIndex) and "yes" or "no")
+            .. "  UnitDebuff " .. (type(UnitDebuff) == "function" and "yes" or "no")
+            .. "  AuraUtil.ForEachAura " .. ((AuraUtil and AuraUtil.ForEachAura) and "yes" or "no"))
+        for _, filter in ipairs({ "HARMFUL|PLAYER", "HARMFUL" }) do
+            local n = 0
+            if C_UnitAuras and C_UnitAuras.GetAuraDataByIndex then
+                for i = 1, 40 do
+                    local ok, a = pcall(C_UnitAuras.GetAuraDataByIndex, "target", i, filter)
+                    if not ok then P(format("    %s #%d: error %s", filter, i, tostring(a))) break end
+                    if IsSecret(a) then P(format("    %s #%d: whole aura secret", filter, i)) break end
+                    if type(a) ~= "table" then break end
+                    n = n + 1
+                    if n <= 6 then
+                        P(format("    %s #%d: %s id %s dur %s exp %s src %s", filter, i, show(a.name), show(a.spellId),
+                            show(a.duration), show(a.expirationTime), show(a.sourceUnit)))
+                    end
+                end
+            end
+            P(format("    %s: %d aura(s)", filter, n))
+        end
+    end
     if GetTime() - lastHidden < 30 then P("  |cffffff00some range results were hidden by the client in the last 30 s|r") end
 end
 
@@ -1016,11 +1295,12 @@ function MC:InitRange()
             -- backup for the cone fill when the client hides cooldown numbers
             if spellID and not IsSecret(spellID) then
                 local info = SpellInfo(spellID)
-                if info and info.name == ConeCfg().spell then castAt = GetTime() end
+                if info and cdState[info.name] then cdState[info.name].castAt = GetTime() end
+                if info then pcall(OnFrostCast, spellID, info.name) end
             end
             return
         end
-        if event == "PLAYER_TARGET_CHANGED" then dotYards, estYards = nil, nil return end
+        if event == "PLAYER_TARGET_CHANGED" then dotYards, estYards, timers.target = nil, nil, nil return end
         -- spell ranges change with talents and new ranks; these events come in bursts
         if pending then return end
         pending = true
